@@ -2,6 +2,15 @@
 
 This document helps agents understand how to work effectively in this bash scripts repository.
 
+## Mandatory Plan & Approval Gate
+
+Before creating, editing, or deleting any files—or running any state-changing command—present a concrete plan covering:
+- What files will be created, modified, or deleted
+- The approach and any design choices or trade-offs
+- How changes will be verified
+
+Stop and wait for explicit user approval (e.g., "approved", "go ahead", "yes") before executing. Only read-only inspection (reading files, listing directories, `git status`/`git log`) is permitted while preparing the plan. Never assume approval or start implementing early.
+
 ## Repository Overview
 
 This is a **bash script collection** organized by functionality. All scripts are personal utilities for Linux desktop/system management (Hyprland, Waybar, systemd, etc.).

@@ -9,10 +9,10 @@
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
 # Script: netstatus.sh
-# Purpose: Display local network interface status in a Groot-styled terminal panel
-# Dependencies: ip, awk, date; optional: nmcli, resolvectl, tput
+# Purpose: Display local network and Tailscale status in a Groot-styled terminal panel
+# Dependencies: ip, awk, date; optional: nmcli, resolvectl, tput, tailscale, jq
 # Author: groot
-# Modified: 2026-06-16
+# Modified: 2026-12-07
 
 set -euo pipefail
 
@@ -34,6 +34,9 @@ BOX_WIDTH="$DEFAULT_BOX_WIDTH"
 VALUE_WIDTH=0
 TARGET_IFACE=""
 PRINT_PORTAL_URL_ONLY=0
+TAILSCALE_ONLY=0
+SHOW_TAILSCALE=1
+TS_ONLINE_ONLY=0
 
 BORDER_COLOR="$BLUE"
 TITLE_COLOR="$LIGHT_CYAN"
@@ -63,6 +66,17 @@ PORTAL_STATE="$NA"
 PORTAL_URL="$NA"
 PORTAL_IP="$NA"
 
+TS_AVAILABLE=0
+TS_STATE="$NA"
+TS_TAILNET="$NA"
+TS_MAGIC_DNS="$NA"
+TS_SELF_INFO="$NA"
+TS_EXIT_NODE="$NA"
+TS_SUBNETS="$NA"
+TS_ONLINE_COUNT=0
+TS_TOTAL_COUNT=0
+TS_NODES=()
+
 # Direct-IP HTTP probe target (Firefox detectportal Fastly anycast IP, port 80)
 # Using a literal IP with a Host header triggers captive portal TCP/80
 # interception without requiring system DNS resolution.
@@ -80,13 +94,16 @@ usage() {
 Usage: $(basename "$0") [options] [interface]
 
 Display the active network interface, address, gateway, DNS, DHCP lease,
-and captive portal status. With no interface, the one carrying the default
-route is used.
+captive portal, and Tailscale tailnet status (including accessible nodes).
+With no interface, the one carrying the default route is used.
 
 Options:
-  -p, --portal    Print only the captured captive portal URL (if detected)
-  -n, --no-color  Disable ANSI color output
-  -h, --help      Show this help
+  -t, --tailscale     Show only Tailscale status and accessible nodes
+  -o, --online        Show only online Tailscale nodes
+      --no-tailscale  Omit the Tailscale section
+  -p, --portal        Print only the captured captive portal URL (if detected)
+  -n, --no-color      Disable ANSI color output
+  -h, --help          Show this help
 
 Environment:
   NETSTATUS_WIDTH  Override panel width (default: ${DEFAULT_BOX_WIDTH})
@@ -96,6 +113,9 @@ EOF
 parse_args() {
     while (($#)); do
         case "$1" in
+            -t|--tailscale|--tailnet) TAILSCALE_ONLY=1; shift ;;
+            -o|--online) TS_ONLINE_ONLY=1; shift ;;
+            --no-tailscale) SHOW_TAILSCALE=0; shift ;;
             -p|--portal) PRINT_PORTAL_URL_ONLY=1; shift ;;
             -n|--no-color) NO_COLOR_MODE=1; shift ;;
             -h|--help) usage; exit 0 ;;
@@ -731,6 +751,187 @@ collect_network() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Tailscale collection
+# ─────────────────────────────────────────────────────────────────────────────
+
+collect_tailscale() {
+    local raw_json="" rc=0
+    local -a summary_lines=()
+    local line
+
+    if ! command -v tailscale >/dev/null 2>&1; then
+        TS_AVAILABLE=0
+        TS_STATE="Not installed"
+        return 0
+    fi
+
+    TS_AVAILABLE=1
+
+    if ! command -v jq >/dev/null 2>&1; then
+        TS_STATE="jq required"
+        return 0
+    fi
+
+    if command -v timeout >/dev/null 2>&1; then
+        raw_json="$(timeout 3 tailscale status --json 2>&1)" || rc=$?
+    else
+        raw_json="$(tailscale status --json 2>&1)" || rc=$?
+    fi
+
+    if ((rc != 0)) || ! jq -e . >/dev/null 2>&1 <<< "$raw_json"; then
+        if [[ "$raw_json" == *"failed to connect"* || "$raw_json" == *"doesn't appear to be running"* ]]; then
+            TS_STATE="Not running"
+        else
+            TS_STATE="Unavailable"
+        fi
+        return 0
+    fi
+
+    mapfile -t summary_lines < <(
+        jq -r '
+            def clean: (. // "" | tostring | gsub("[\\r\\n\\t]"; " ") | gsub("[^ -~]"; ""));
+            def short_name:
+                ((.DNSName // "" | split(".")[0] // "") as $d
+                | if $d != "" then $d else (.HostName // "") end) | clean;
+            def ipv4_or_first:
+                ([(.TailscaleIPs // [])[] | select(contains(":") | not)][0]
+                // (.TailscaleIPs // [])[0] // "") | clean;
+            def personal_peers:
+                [(.Peer // {})[]
+                | select((.ExitNode // false) or (((.DNSName // "") | test("\\.mullvad\\.ts\\.net\\.?$")) | not))];
+
+            (.BackendState // "Unknown" | clean),
+
+            ((.CurrentTailnet.Name // .MagicDNSSuffix // "") | clean),
+
+            (
+                (.CurrentTailnet.Name // "") as $tname
+                | (.MagicDNSSuffix // "") as $suffix
+                | if (.CurrentTailnet.MagicDNSEnabled // false) then
+                    if ($suffix != "" and $suffix != $tname) then $suffix else "Enabled" end
+                  elif $suffix != "" then
+                    "\($suffix) (disabled)"
+                  else
+                    "Disabled"
+                  end
+                | clean
+            ),
+
+            (
+                (.Self // {}) as $s
+                | ($s | short_name) as $sname
+                | ($s | ipv4_or_first) as $sip
+                | (if ($s.ExitNodeOption // false) then " [exit]" else "" end) as $sexit
+                | if ($sname != "" and $sip != "") then
+                    "\($sname) (\($sip))\($sexit)"
+                  elif $sname != "" then
+                    "\($sname)\($sexit)"
+                  else
+                    $sip
+                  end
+            ),
+
+            (
+                .ExitNodeStatus as $e
+                | if $e == null then
+                    "None"
+                  else
+                    ([(.Peer // {})[] | select(.ID == $e.ID)][0]) as $p
+                    | (
+                        if $p != null then ($p | short_name)
+                        else (($e.TailscaleIPs // [])[0] // $e.ID // "unknown" | clean)
+                        end
+                      ) as $ename
+                    | (
+                        if ($e.Online // true) | not then "offline"
+                        elif $p == null then "active"
+                        elif ($p.CurAddr // "") != "" then "direct"
+                        elif ($p.Relay // "") != "" then "relay:\($p.Relay | clean)"
+                        else "idle"
+                        end
+                      ) as $elink
+                    | "\($ename) (\($elink))"
+                  end
+            ),
+
+            (
+                [
+                    personal_peers[]
+                    | select((.PrimaryRoutes // []) | length > 0)
+                    | (. | short_name) as $n
+                    | ((.PrimaryRoutes // [])[] | "\(clean) (\($n))")
+                ] | join(", ")
+            ),
+
+            (personal_peers | map(select(.Online == true)) | length | tostring),
+
+            (personal_peers | length | tostring)
+        ' <<< "$raw_json"
+    )
+
+    TS_STATE="${summary_lines[0]:-$NA}"
+    [[ -n "${summary_lines[1]:-}" ]] && TS_TAILNET="${summary_lines[1]}"
+    [[ -n "${summary_lines[2]:-}" ]] && TS_MAGIC_DNS="${summary_lines[2]}"
+    [[ -n "${summary_lines[3]:-}" ]] && TS_SELF_INFO="${summary_lines[3]}"
+    [[ -n "${summary_lines[4]:-}" ]] && TS_EXIT_NODE="${summary_lines[4]}"
+    [[ -n "${summary_lines[5]:-}" ]] && TS_SUBNETS="${summary_lines[5]}"
+    TS_ONLINE_COUNT="${summary_lines[6]:-0}"
+    TS_TOTAL_COUNT="${summary_lines[7]:-0}"
+
+    TS_NODES=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && TS_NODES+=("$line")
+    done < <(
+        jq -r --argjson online_only "$TS_ONLINE_ONLY" '
+            def clean: (. // "" | tostring | gsub("[\\r\\n\\t]"; " ") | gsub("[^ -~]"; ""));
+            def short_name:
+                ((.DNSName // "" | split(".")[0] // "") as $d
+                | if $d != "" then $d else (.HostName // "unknown") end) | clean;
+            def ipv4_or_first:
+                ([(.TailscaleIPs // [])[] | select(contains(":") | not)][0]
+                // (.TailscaleIPs // [])[0] // "N/A") | clean;
+
+            [
+                (.Peer // {})[]
+                | select((.ExitNode // false) or (((.DNSName // "") | test("\\.mullvad\\.ts\\.net\\.?$")) | not))
+                | select($online_only == 0 or (.Online == true))
+            ]
+            | sort_by(
+                (if (.ExitNode // false) then 0 else 1 end),
+                (if (.Online // false) then 0 else 1 end),
+                (short_name | ascii_downcase)
+              )
+            | .[]
+            | (if (.Online // false) then "1" else "0" end) as $online
+            | (if (.ExitNode // false) then "1" else "0" end) as $active_exit
+            | short_name as $name
+            | ipv4_or_first as $ip
+            | ((.OS // "N/A") | clean) as $os
+            | (
+                if (.Expired // false) then "expired"
+                elif (.Online // false) | not then "offline"
+                elif (.CurAddr // "") != "" then "direct"
+                elif (.Active // false) and ((.Relay // "") != "") then "relay:\(.Relay | clean)"
+                elif (.Relay // "") != "" then "idle (\(.Relay | clean))"
+                else "online"
+                end
+              ) as $link
+            | (
+                [
+                    (if (.ExitNode // false) then "exit*"
+                     elif (.ExitNodeOption // false) then "exit"
+                     else empty end),
+                    (if ((.PrimaryRoutes // []) | length > 0) then "subnet" else empty end),
+                    (if (.ShareeNode // false) then "shared" else empty end)
+                ] | join(",")
+              ) as $tags
+            | (if $tags != "" then "\($link) [\($tags)]" else $link end) as $info
+            | "\($online)\u001f\($active_exit)\u001f\($name)\u001f\($ip)\u001f\($os)\u001f\($info)"
+        ' <<< "$raw_json"
+    )
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Rendering
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -756,12 +957,19 @@ row_color() {
 
     case "$kind" in
         status)
-            if [[ "$value" == "UP" || "$value" == "CLEAR (Online)" ]]; then
+            if [[ "$value" == "UP" || "$value" == "CLEAR (Online)" || "$value" == "Running" ]]; then
                 printf '%s' "$STATUS_UP_COLOR"
-            elif [[ "$value" == "DETECTED" ]]; then
+            elif [[ "$value" == "DETECTED" || "$value" == "NeedsLogin" || "$value" == "NeedsMachineAuth" || "$value" == "Starting" ]]; then
                 printf '%s' "$STATUS_WARN_COLOR"
             else
                 printf '%s' "$STATUS_DOWN_COLOR"
+            fi
+            ;;
+        exit_node)
+            if [[ "$value" == *"(offline)"* ]]; then
+                printf '%s' "$STATUS_DOWN_COLOR"
+            else
+                printf '%s' "$STATUS_UP_COLOR"
             fi
             ;;
         muted) printf '%s' "$MUTED_COLOR" ;;
@@ -826,6 +1034,143 @@ draw_row() {
         "$BORDER_COLOR" "$RESET_COLOR"
 }
 
+draw_muted_line() {
+    local text="$1"
+    local text_width=$((BOX_WIDTH - 6))
+
+    text="$(truncate_value "$text" "$text_width")"
+    printf '%b│%b  %b%-*s%b  %b│%b\n' \
+        "$BORDER_COLOR" "$RESET_COLOR" \
+        "$MUTED_COLOR" "$text_width" "$text" "$RESET_COLOR" \
+        "$BORDER_COLOR" "$RESET_COLOR"
+}
+
+draw_tailscale_node_row() {
+    local online="$1"
+    local active_exit="$2"
+    local name="$3"
+    local ip="$4"
+    local os="$5"
+    local info="$6"
+    local inner_width=$((BOX_WIDTH - 2))
+    local dot dot_color name_color ip_color os_color info_color
+    local ip_width=15 os_width=8 rem name_width info_width
+
+    if [[ "$online" == "1" ]]; then
+        dot="●"
+        dot_color="$STATUS_UP_COLOR"
+        if [[ "$active_exit" == "1" ]]; then
+            name_color="$STATUS_UP_COLOR"
+        else
+            name_color="$VALUE_COLOR"
+        fi
+        ip_color="$VALUE_COLOR"
+        os_color="$MUTED_COLOR"
+        if [[ "$active_exit" == "1" || "$info" == direct* ]]; then
+            info_color="$STATUS_UP_COLOR"
+        elif [[ "$info" == relay:* ]]; then
+            info_color="$STATUS_WARN_COLOR"
+        elif [[ "$info" == expired* ]]; then
+            info_color="$STATUS_DOWN_COLOR"
+        else
+            info_color="$MUTED_COLOR"
+        fi
+    else
+        dot="○"
+        dot_color="$MUTED_COLOR"
+        name_color="$MUTED_COLOR"
+        ip_color="$MUTED_COLOR"
+        os_color="$MUTED_COLOR"
+        info_color="$MUTED_COLOR"
+    fi
+
+    if ((inner_width >= 66)); then
+        rem=$((inner_width - 35))
+        name_width=$((rem * 46 / 100))
+        ((name_width > 24)) && name_width=24
+        info_width=$((rem - name_width))
+
+        name="$(truncate_value "$name" "$name_width")"
+        ip="$(truncate_value "$ip" "$ip_width")"
+        os="$(truncate_value "$os" "$os_width")"
+        info="$(truncate_value "$info" "$info_width")"
+
+        printf '%b│%b  %b%s%b %b%-*s%b  %b%-*s%b  %b%-*s%b  %b%-*s%b  %b│%b\n' \
+            "$BORDER_COLOR" "$RESET_COLOR" \
+            "$dot_color" "$dot" "$RESET_COLOR" \
+            "$name_color" "$name_width" "$name" "$RESET_COLOR" \
+            "$ip_color" "$ip_width" "$ip" "$RESET_COLOR" \
+            "$os_color" "$os_width" "$os" "$RESET_COLOR" \
+            "$info_color" "$info_width" "$info" "$RESET_COLOR" \
+            "$BORDER_COLOR" "$RESET_COLOR"
+    else
+        rem=$((inner_width - 25))
+        name_width=$((rem * 52 / 100))
+        info_width=$((rem - name_width))
+
+        name="$(truncate_value "$name" "$name_width")"
+        ip="$(truncate_value "$ip" "$ip_width")"
+        info="$(truncate_value "$info" "$info_width")"
+
+        printf '%b│%b  %b%s%b %b%-*s%b  %b%-*s%b  %b%-*s%b  %b│%b\n' \
+            "$BORDER_COLOR" "$RESET_COLOR" \
+            "$dot_color" "$dot" "$RESET_COLOR" \
+            "$name_color" "$name_width" "$name" "$RESET_COLOR" \
+            "$ip_color" "$ip_width" "$ip" "$RESET_COLOR" \
+            "$info_color" "$info_width" "$info" "$RESET_COLOR" \
+            "$BORDER_COLOR" "$RESET_COLOR"
+    fi
+}
+
+render_tailscale_sections() {
+    local section_title="Tailnet Nodes"
+    local entry online active_exit name ip os info
+
+    draw_section "Tailscale"
+    draw_row "State" "$TS_STATE" "status"
+
+    if [[ "$TS_STATE" == "Running" ]]; then
+        draw_row "Tailnet" "$TS_TAILNET"
+        if [[ "$TS_MAGIC_DNS" != "$NA" ]]; then
+            draw_row "MagicDNS" "$TS_MAGIC_DNS"
+        fi
+        draw_row "Self" "$TS_SELF_INFO"
+        draw_row "Exit Node" "$TS_EXIT_NODE" "exit_node"
+        if [[ "$TS_SUBNETS" != "$NA" ]]; then
+            draw_row "Subnets" "$TS_SUBNETS"
+        fi
+
+        draw_rule
+        if ((TS_ONLINE_ONLY)); then
+            section_title="Tailnet Nodes (${TS_ONLINE_COUNT} online)"
+        else
+            section_title="Tailnet Nodes (${TS_ONLINE_COUNT} online / ${TS_TOTAL_COUNT} total)"
+        fi
+        draw_section "$section_title"
+
+        if ((${#TS_NODES[@]} == 0)); then
+            if ((TS_ONLINE_ONLY)); then
+                draw_muted_line "No online nodes"
+            else
+                draw_muted_line "No accessible nodes"
+            fi
+        else
+            for entry in "${TS_NODES[@]}"; do
+                IFS=$'\x1f' read -r online active_exit name ip os info <<< "$entry"
+                draw_tailscale_node_row "$online" "$active_exit" "$name" "$ip" "$os" "$info"
+            done
+        fi
+    fi
+}
+
+render_tailscale_panel() {
+    draw_top
+    draw_title "TAILSCALE STATUS"
+    draw_rule
+    render_tailscale_sections
+    draw_bottom
+}
+
 render_panel() {
     draw_top
     draw_title "NETWORK STATUS"
@@ -853,6 +1198,10 @@ render_panel() {
     draw_row "Status" "$PORTAL_STATE" "status"
     draw_row "Portal URL" "$PORTAL_URL"
     draw_row "Portal IP" "$PORTAL_IP"
+    if ((SHOW_TAILSCALE && TS_AVAILABLE)); then
+        draw_rule
+        render_tailscale_sections
+    fi
     draw_bottom
 
     if [[ "$PORTAL_URL" != "$NA" ]]; then
@@ -868,15 +1217,27 @@ main() {
     parse_args "$@"
     disable_colors_if_needed
     calculate_layout
-    require_commands "ip" "awk" "date"
-    collect_network
 
     if ((PRINT_PORTAL_URL_ONLY)); then
+        require_commands "ip" "awk" "date"
+        collect_network
         if [[ "$PORTAL_URL" != "$NA" ]]; then
             printf '%s\n' "$PORTAL_URL"
             exit 0
         fi
         exit 1
+    fi
+
+    if ((TAILSCALE_ONLY)); then
+        collect_tailscale
+        render_tailscale_panel
+        exit 0
+    fi
+
+    require_commands "ip" "awk" "date"
+    collect_network
+    if ((SHOW_TAILSCALE)); then
+        collect_tailscale
     fi
 
     render_panel
