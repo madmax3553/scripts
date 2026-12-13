@@ -8,6 +8,12 @@
 #  ░   ░   ░▒ ░ ▒░  ░ ▒ ▒░   ░ ▒ ▒░     ░
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
+# Script: repostatus-generate.sh
+# Purpose: Generate repostatus JSON output for Waybar cache system
+# Dependencies: repostatus, jq
+# Author: groot
+# Modified: 2026-12-12
+
 # Helper script: Generate repostatus output for waybar
 # This is separated to avoid shell quoting issues in cache system
 

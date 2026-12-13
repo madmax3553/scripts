@@ -9,10 +9,10 @@
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
 # Script: dotfiles-status.sh
-# Purpose: Dotfiles symlink status checker
-# Dependencies: stow, find
+# Purpose: Audit stowed dotfiles links and unmanaged entries in the home directory
+# Dependencies: stow, find, sed, sort, ls
 # Author: groot
-# Modified: 2026-01-24
+# Modified: 2026-12-12
 
 set -euo pipefail
 

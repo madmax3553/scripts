@@ -1,4 +1,11 @@
 #!/home/groot/.local/share/journal-venv/bin/python3
+# Script: update_watchlist.py
+# Purpose: Sync streaming providers via JustWatch, archive watched items, and manage watchlist notes
+# Dependencies: python3, simplejustwatchapi
+# Usage: update_watchlist.py [--help] [options]
+# Author: groot
+# Modified: 2026-12-12
+
 import argparse
 import fcntl
 import json

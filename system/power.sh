@@ -8,6 +8,12 @@
 #  ░   ░   ░▒ ░ ▒░  ░ ▒ ▒░   ░ ▒ ▒░     ░
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
+# Script: power.sh
+# Purpose: Power and session management actions (lock, logout, suspend, reboot, shutdown)
+# Dependencies: systemctl, loginctl (optional: hyprlock, swaylock, hyprctl)
+# Author: groot
+# Modified: 2026-12-12
+
 set -euo pipefail
 
 lock_session() {

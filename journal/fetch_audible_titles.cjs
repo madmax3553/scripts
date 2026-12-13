@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+// Script: fetch_audible_titles.cjs
+// Purpose: Scrape owned Audible library titles via Playwright for readlist import
+// Dependencies: node, playwright
+// Usage: fetch_audible_titles.cjs [--domain www.audible.com] [--headless] [--max-pages N]
+// Author: groot
+// Modified: 2026-12-12
 
 const fs = require('fs');
 const readline = require('readline');

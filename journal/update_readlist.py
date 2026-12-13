@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# Script: update_readlist.py
+# Purpose: Sync, import from Audible, archive, and manage entries in the journal readlist
+# Dependencies: python3, requests (optional: fetch_audible_titles.cjs)
+# Usage: update_readlist.py [--help] [options]
+# Author: groot
+# Modified: 2026-12-12
+
 import argparse
 import html
 import json

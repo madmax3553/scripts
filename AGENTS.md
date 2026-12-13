@@ -24,18 +24,20 @@ This is a **bash script collection** organized by functionality. All scripts are
 
 ```
 scripts/
+├── scripts-menu.sh      # Interactive fzf menu for browsing, inspecting, and running scripts
 ├── lib/                 # Shared libraries - source these, don't modify structure
 │   ├── colors.sh       # ANSI color codes and semantic aliases
 │   ├── common.sh       # Logging, error handling, utility functions
 │   └── waybar-cache.sh # Caching for Waybar status modules
+├── bin/                # Arch/Git maintenance utilities
 ├── waybar/             # Waybar status bar modules (output JSON for Waybar)
 ├── hypr/               # Hyprland window manager utilities
 ├── system/             # System/desktop utilities
-├── journal/            # Note-taking and TODO management
-├── launcher/           # Application launchers
+├── journal/            # Note-taking, TODO, and watchlist/readlist management
+├── launcher/           # Application and tab launchers
 ├── clipboard/          # Clipboard utilities
 ├── other/              # Miscellaneous utilities
-└── archive/            # Deprecated scripts (do not modify)
+└── archive/            # Deprecated scripts (old-versions/, one-offs/) — do not modify
 ```
 
 ## Code Organization & Patterns
@@ -163,7 +165,7 @@ waybar_output "12W" "Charging 85%" "charging"
 - Use `(( ))` for arithmetic
 
 ### Error Handling
-- Always use `set -euo pipefail` at top of script
+- Use `set -euo pipefail` by default at the top of new scripts (intentional exceptions: Waybar modules that must degrade gracefully and exit `0`, exit-code predicates like `on-ac`, `ranger`'s `scope.sh`, and thin wrappers)
 - Check command existence before use: `require_command cmd`
 - Exit with meaningful codes (0 = success, 1 = error)
 - Log errors before exiting: `log_error "msg" && die "msg"`

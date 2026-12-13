@@ -10,8 +10,9 @@
 #      ░    ░         ░ ░      ░ ░
 # Script: update
 # Purpose: Comprehensive system updater with Braille spinner and Groot Logo
+# Dependencies: pacman, yay, flatpak, sudo (optional)
 # Author: groot
-# Modified: 2026-04-17
+# Modified: 2026-12-12
 
 set -euo pipefail
 

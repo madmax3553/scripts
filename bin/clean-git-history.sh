@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
-
-# clean-git-history.sh - Purge bloated files/folders from a Git repository's history
-# Uses git-filter-repo for safe and fast history rewriting
+#  ▄████  ██▀███   ▒█████   ▒█████  ▄▄▄█████▓
+# ██▒ ▀█▒▓██ ▒ ██▒▒██▒  ██▒▒██▒  ██▒▓  ██▒ ▓▒
+#▒██░▄▄▄░▓██ ░▄█ ▒▒██░  ██▒▒██░  ██▒▒ ▓██░ ▒░
+#░▓█  ██▓▒██▀▀█▄  ▒██   ██░▒██   ██░░ ▓██▓ ░
+#░▒▓███▀▒░██▓ ▒██▒░ ████▓▒░░ ████▓▒░  ▒██▒ ░
+# ░▒   ▒ ░ ▒▓ ░▒▓░░ ▒░▒░▒░ ░ ▒░▒░▒░   ▒ ░░
+#  ░   ░   ░▒ ░ ▒░  ░ ▒ ▒░   ░ ▒ ▒░     ░
+#░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
+#      ░    ░         ░ ░      ░ ░
+# Script: clean-git-history.sh
+# Purpose: Purge bloated files or folders from a Git repository's history using git-filter-repo
+# Dependencies: git, git-filter-repo
+# Author: groot
+# Modified: 2026-12-12
 
 set -euo pipefail
 

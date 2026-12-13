@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
-
-# clean-cache.sh - Reclaim system disk space by cleaning caches and logs
-# Safe for run on Arch Linux
+#  ▄████  ██▀███   ▒█████   ▒█████  ▄▄▄█████▓
+# ██▒ ▀█▒▓██ ▒ ██▒▒██▒  ██▒▒██▒  ██▒▓  ██▒ ▓▒
+#▒██░▄▄▄░▓██ ░▄█ ▒▒██░  ██▒▒██░  ██▒▒ ▓██░ ▒░
+#░▓█  ██▓▒██▀▀█▄  ▒██   ██░▒██   ██░░ ▓██▓ ░
+#░▒▓███▀▒░██▓ ▒██▒░ ████▓▒░░ ████▓▒░  ▒██▒ ░
+# ░▒   ▒ ░ ▒▓ ░▒▓░░ ▒░▒░▒░ ░ ▒░▒░▒░   ▒ ░░
+#  ░   ░   ░▒ ░ ▒░  ░ ▒ ▒░   ░ ▒ ▒░     ░
+#░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
+#      ░    ░         ░ ░      ░ ░
+# Script: clean-cache.sh
+# Purpose: Reclaim system disk space by cleaning caches and logs on Arch Linux
+# Dependencies: pacman, paccache, journalctl, du, find
+# Author: groot
+# Modified: 2026-12-12
 
 set -euo pipefail
 

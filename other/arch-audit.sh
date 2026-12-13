@@ -9,10 +9,10 @@
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
 # Script: arch-audit.sh
-# Purpose: Arch Linux system audit and cleanup
-# Dependencies: pacman, paccache
+# Purpose: Review orphaned packages, pacman cache usage, and large installed packages on Arch
+# Dependencies: pacman, paccache, du, awk, column, sudo
 # Author: groot
-# Modified: 2026-01-24
+# Modified: 2026-12-12
 
 set -euo pipefail
 COLOR_BLUE="\e[34m"
@@ -60,7 +60,7 @@ else
     for i in "${!orphan_array[@]}"; do
         pkg=${orphan_array[$i]}
         printf "\n${STYLE_BOLD}--- Orphan %s of %s: %s ---${STYLE_RESET}\n" "$((i+1))" "${#orphan_array[@]}" "$pkg"
-        pacman -Qi "$pkg"
+        pacman -Qi "$pkg" || echo "Warning: $pkg info not found."
         echo
 
         while true; do
