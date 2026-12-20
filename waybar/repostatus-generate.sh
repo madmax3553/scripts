@@ -26,7 +26,7 @@ repos=$(echo "$json_data" | jq -c ".repos[]?" 2>/dev/null)
 
 good_count=$(echo "$status_counts" | jq -r ".clean // 0")
 dirty_count=$(( $(echo "$status_counts" | jq -r ".dirty // 0") + $(echo "$status_counts" | jq -r ".ahead // 0") ))
-bad_count=$(( $(echo "$status_counts" | jq -r ".behind // 0") + $(echo "$status_counts" | jq -r ".diverged // 0") ))
+bad_count=$(( $(echo "$status_counts" | jq -r ".behind // 0") + $(echo "$status_counts" | jq -r ".diverged // 0") + $(echo "$status_counts" | jq -r ".conflict // 0") ))
 uninitialized_count=$(echo "$status_counts" | jq -r ".uninitialized // 0")
 
 green_color="#a6e3a1"

@@ -658,6 +658,10 @@ tooltip label {
   color: $RED;
 }
 
+#custom-repostatus.conflict {
+  color: $RED;
+}
+
 #custom-repostatus.fetch_failed {
   color: $RED;
 }

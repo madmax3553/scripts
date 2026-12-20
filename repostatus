@@ -10,9 +10,9 @@
 #      ░    ░         ░ ░      ░ ░
 # Script: repostatus
 # Purpose: Git repository manager with TUI and multi-system dotfiles sync
-# Dependencies: git, fzf (for interactive mode)
+# Dependencies: git, fzf (for interactive mode), jq (optional, for JSON)
 # Author: groot
-# Modified: 2026-06-14
+# Modified: 2026-12-20
 
 set -e
 
@@ -23,16 +23,25 @@ FIRST_ARG="${1:-}"
 SECOND_ARG="${2:-}"
 
 # Show help
-if [ "$FIRST_ARG" = "-h" ] || [ "$FIRST_ARG" = "--help" ]; then
+if [[ "$FIRST_ARG" == "-h" || "$FIRST_ARG" == "--help" ]]; then
     cat <<EOF
 repostatus - Git repository manager with multi-system dotfiles sync
 
 USAGE:
-  $(basename "$0")              Interactive TUI mode (default)
-  $(basename "$0") --sync       Sync all dirty repositories
-  $(basename "$0") --commit     Commit all dirty repositories
-  $(basename "$0") --dotfiles   Sync dotfiles (host-specific branches)
-  $(basename "$0") --json-summary  JSON output for Waybar
+  $(basename "$0")                  Interactive TUI mode (default)
+  $(basename "$0") --sync           Sync all behind repositories
+  $(basename "$0") --resolve        Auto-merge diverged repos & resolve conflicts
+  $(basename "$0") --conflicts      Alias for --resolve
+  $(basename "$0") --commit         Commit all dirty repositories
+  $(basename "$0") --dotfiles       Sync dotfiles (host-specific branches)
+  $(basename "$0") --json-summary   JSON output for Waybar
+
+ENVIRONMENT:
+  REPOSTATUS_MERGE_STRATEGY  "merge" (default, true merges) or "rebase"
+  REPOSTATUS_FETCH_JOBS      Parallel fetch concurrency (default: 8)
+  REPOSTATUS_FETCH_INTERVAL  Seconds between fetches (default: 300, 60 in JSON mode)
+  REPOSTATUS_FORCE_FETCH     Set to 1 to force fetch
+  REPOSTATUS_DISABLE_FETCH   Set to 1 to skip fetching
 
 DOTFILES SYNC:
   Manages dotfiles across multiple systems using per-host git branches.
@@ -61,6 +70,7 @@ DOTFILES SYNC:
 EXAMPLES:
   $(basename "$0")              # Interactive mode
   $(basename "$0") --sync       # Quick sync all repos
+  $(basename "$0") --resolve    # Merge diverged repos & resolve any conflicts
   $(basename "$0") --dotfiles   # Sync dotfiles with diff review
 EOF
     exit 0
@@ -79,12 +89,17 @@ DIRTY="🟡"
 AHEAD="🔵"
 BEHIND="🟠"
 DIVERGED="🔴"
+CONFLICT="💥"
 UNINITIALIZED="⚪"
 FETCH_FAILED="⛔"
 
+# Merge strategy for diverged repos: "merge" (true merge) or "rebase"
+MERGE_STRATEGY="${REPOSTATUS_MERGE_STRATEGY:-merge}"
+FETCH_JOBS="${REPOSTATUS_FETCH_JOBS:-8}"
+
 # When called from waybar with --json-summary, use shorter fetch interval
 # to avoid double-wait (waybar interval + script interval)
-if [ "$FIRST_ARG" = "--json-summary" ]; then
+if [[ "$FIRST_ARG" == "--json-summary" ]]; then
     FETCH_INTERVAL=${REPOSTATUS_FETCH_INTERVAL:-60}
 else
     FETCH_INTERVAL=${REPOSTATUS_FETCH_INTERVAL:-300}
@@ -93,54 +108,80 @@ FORCE_FETCH=${REPOSTATUS_FORCE_FETCH:-0}
 DISABLE_FETCH=${REPOSTATUS_DISABLE_FETCH:-0}
 LAST_FETCH_FILE="$CACHE_DIR/last_fetch"
 
+get_git_op_state() {
+    local repo_dir="$1"
+    local git_dir
+    git_dir=$(git -C "$repo_dir" rev-parse --git-dir 2>/dev/null) || return 0
+    if [[ "$git_dir" != /* ]]; then
+        git_dir="$repo_dir/$git_dir"
+    fi
+
+    if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; then
+        echo "rebase"
+    elif [[ -f "$git_dir/MERGE_HEAD" ]]; then
+        echo "merge"
+    elif [[ -f "$git_dir/CHERRY_PICK_HEAD" ]]; then
+        echo "cherry-pick"
+    elif [[ -f "$git_dir/REVERT_HEAD" ]]; then
+        echo "revert"
+    fi
+}
+
+has_unmerged_files() {
+    local repo_dir="$1"
+    [[ -n "$(git -C "$repo_dir" diff --name-only --diff-filter=U 2>/dev/null)" ]]
+}
+
 get_repo_status() {
     local repo_dir="$1"
-    cd "$repo_dir"
 
     # Refresh git index to ensure stat information is up-to-date
     # This prevents false "dirty" detection due to stale index stat entries
-    git update-index --refresh >/dev/null 2>&1 || true
+    git -C "$repo_dir" update-index --refresh >/dev/null 2>&1 || true
+
+    # Detect active merge/rebase/cherry-pick/revert or unmerged conflict paths first
+    if has_unmerged_files "$repo_dir" || [[ -n "$(get_git_op_state "$repo_dir")" ]]; then
+        echo "conflict"
+        return
+    fi
 
     # Check if there are any remote branches
-    if [ -z "$(git branch -r)" ]; then
+    if [[ -z "$(git -C "$repo_dir" branch -r 2>/dev/null)" ]]; then
         echo "uninitialized"
         return
     fi
 
-    # Get repo name
-    local repo_name=$(basename "$repo_dir")
-
     # Check if there are uncommitted changes
-    if ! (git diff-index --quiet HEAD -- 2>/dev/null); then
+    if ! git -C "$repo_dir" diff-index --quiet HEAD -- 2>/dev/null; then
         echo "dirty"
         return
     fi
 
     # Check for untracked files
-    if [ -n "$(git ls-files --others --exclude-standard)" ]; then
+    if [[ -n "$(git -C "$repo_dir" ls-files --others --exclude-standard 2>/dev/null)" ]]; then
         echo "dirty"
         return
     fi
 
     # Check if ahead/behind/diverged from remote
-    local upstream=$(git rev-parse --abbrev-ref --symbolic-full-name @{u} 2>/dev/null || true)
-    if [ -n "$upstream" ]; then
-        local local_commit=$(git rev-parse @ 2>/dev/null || true)
-        local remote_commit=$(git rev-parse @{u} 2>/dev/null || true)
-        local base_commit=$(git merge-base @ @{u} 2>/dev/null || true)
+    local upstream
+    upstream=$(git -C "$repo_dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+    if [[ -n "$upstream" ]]; then
+        local local_commit remote_commit base_commit
+        local_commit=$(git -C "$repo_dir" rev-parse @ 2>/dev/null || true)
+        remote_commit=$(git -C "$repo_dir" rev-parse '@{u}' 2>/dev/null || true)
+        base_commit=$(git -C "$repo_dir" merge-base @ '@{u}' 2>/dev/null || true)
 
-        if [ -z "$local_commit" ] || [ -z "$remote_commit" ] || [ -z "$base_commit" ]; then
-            # If any of the commits are not found, the repo is likely in a weird state
-            # (e.g. empty, no upstream). We'll just call it clean and move on.
+        if [[ -z "$local_commit" || -z "$remote_commit" || -z "$base_commit" ]]; then
             echo "clean"
             return
         fi
 
-        if [ "$local_commit" = "$remote_commit" ]; then
+        if [[ "$local_commit" == "$remote_commit" ]]; then
             echo "clean"
-        elif [ "$local_commit" = "$base_commit" ]; then
+        elif [[ "$local_commit" == "$base_commit" ]]; then
             echo "behind"
-        elif [ "$remote_commit" = "$base_commit" ]; then
+        elif [[ "$remote_commit" == "$base_commit" ]]; then
             echo "ahead"
         else
             echo "diverged"
@@ -158,9 +199,24 @@ get_status_icon_plain() {
     ahead) echo "$AHEAD" ;;
     behind) echo "$BEHIND" ;;
     diverged) echo "$DIVERGED" ;;
+    conflict) echo "$CONFLICT" ;;
     uninitialized) echo "$UNINITIALIZED" ;;
     fetch_failed) echo "$FETCH_FAILED" ;;
     *) echo "❓" ;;
+    esac
+}
+
+get_status_priority() {
+    case "$1" in
+    conflict) echo 0 ;;
+    diverged) echo 1 ;;
+    fetch_failed) echo 2 ;;
+    dirty) echo 3 ;;
+    uninitialized) echo 4 ;;
+    behind) echo 5 ;;
+    ahead) echo 6 ;;
+    clean) echo 7 ;;
+    *) echo 8 ;;
     esac
 }
 
@@ -168,14 +224,25 @@ get_worst_status() {
     local worst="clean"
     for status in "$@"; do
         case "$status" in
-        diverged)
-            worst="diverged"
+        conflict)
+            worst="conflict"
             break
             ;;
-        fetch_failed) worst="fetch_failed" ;;
-        dirty | uninitialized) [ "$worst" != "fetch_failed" ] && worst="dirty" ;;
-        behind) [ "$worst" != "dirty" ] && [ "$worst" != "fetch_failed" ] && worst="behind" ;;
-        ahead) [ "$worst" != "dirty" ] && [ "$worst" != "behind" ] && [ "$worst" != "fetch_failed" ] && worst="ahead" ;;
+        diverged)
+            worst="diverged"
+            ;;
+        fetch_failed)
+            [[ "$worst" != "diverged" ]] && worst="fetch_failed"
+            ;;
+        dirty | uninitialized)
+            [[ "$worst" != "diverged" && "$worst" != "fetch_failed" ]] && worst="dirty"
+            ;;
+        behind)
+            [[ "$worst" != "diverged" && "$worst" != "fetch_failed" && "$worst" != "dirty" ]] && worst="behind"
+            ;;
+        ahead)
+            [[ "$worst" == "clean" ]] && worst="ahead"
+            ;;
         esac
     done
     echo "$worst"
@@ -201,32 +268,41 @@ sync_repos() {
     local repos_to_sync=("$@")
     local synced=0
     local up_to_date=0
+    local ahead_list=()
     local failed=()
     local skipped_dirty=()
     local skipped_diverged=()
+    local skipped_conflict=()
     local total=${#repos_to_sync[@]}
     local current=0
 
-    if [ "$total" -eq 0 ]; then
+    if (( total == 0 )); then
         echo "No repositories selected."
         return
     fi
 
     for repo_path in "${repos_to_sync[@]}"; do
-        cd "$repo_path"
-        local repo_name=$(basename "$repo_path")
-        local status=$(get_repo_status "$repo_path")
+        local repo_name status pull_output
+        repo_name=$(basename "$repo_path")
+        status=$(get_repo_status "$repo_path")
 
         current=$((current + 1))
-        printf '[%d/%d] Syncing %s\n' "$current" "$total" "$repo_name"
+        printf '[%d/%d] Syncing %s (%s)\n' "$current" "$total" "$repo_name" "$status"
 
         case "$status" in
         behind)
-            if git pull --quiet 2>/dev/null; then
+            if pull_output=$(git -C "$repo_path" pull --quiet 2>&1); then
                 synced=$((synced + 1))
             else
-                failed+=("$repo_name")
+                if [[ "$(get_repo_status "$repo_path")" == "conflict" ]]; then
+                    skipped_conflict+=("$repo_name")
+                else
+                    failed+=("$repo_name: ${pull_output%%$'\n'*}")
+                fi
             fi
+            ;;
+        conflict)
+            skipped_conflict+=("$repo_name")
             ;;
         dirty)
             skipped_dirty+=("$repo_name")
@@ -234,7 +310,10 @@ sync_repos() {
         diverged)
             skipped_diverged+=("$repo_name")
             ;;
-        clean | ahead)
+        ahead)
+            ahead_list+=("$repo_name")
+            ;;
+        clean)
             up_to_date=$((up_to_date + 1))
             ;;
         esac
@@ -245,26 +324,40 @@ sync_repos() {
     printf '  Synced: %d\n' "$synced"
     printf '  Already up to date: %d\n' "$up_to_date"
 
+    if (( ${#ahead_list[@]} > 0 )); then
+        printf '  Ahead - unpushed commits (%d):\n' "${#ahead_list[@]}"
+        for repo in "${ahead_list[@]}"; do
+            printf '    - %s\n' "$repo"
+        done
+    fi
+
     # Only show problem details if there are any
-    if [ ${#failed[@]} -gt 0 ] || [ ${#skipped_dirty[@]} -gt 0 ] || [ ${#skipped_diverged[@]} -gt 0 ]; then
+    if (( ${#failed[@]} > 0 || ${#skipped_dirty[@]} > 0 || ${#skipped_diverged[@]} > 0 || ${#skipped_conflict[@]} > 0 )); then
         printf '\nIssues\n'
 
-        if [ ${#failed[@]} -gt 0 ]; then
+        if (( ${#skipped_conflict[@]} > 0 )); then
+            printf '  Conflicts (%d) — run with --resolve or press alt-m:\n' "${#skipped_conflict[@]}"
+            for repo in "${skipped_conflict[@]}"; do
+                printf '    - %s\n' "$repo"
+            done
+        fi
+
+        if (( ${#failed[@]} > 0 )); then
             printf '  Failed (%d):\n' "${#failed[@]}"
             for repo in "${failed[@]}"; do
                 printf '    - %s\n' "$repo"
             done
         fi
 
-        if [ ${#skipped_dirty[@]} -gt 0 ]; then
+        if (( ${#skipped_dirty[@]} > 0 )); then
             printf '  Skipped - local changes (%d):\n' "${#skipped_dirty[@]}"
             for repo in "${skipped_dirty[@]}"; do
                 printf '    - %s\n' "$repo"
             done
         fi
 
-        if [ ${#skipped_diverged[@]} -gt 0 ]; then
-            printf '  Skipped - diverged (%d):\n' "${#skipped_diverged[@]}"
+        if (( ${#skipped_diverged[@]} > 0 )); then
+            printf '  Skipped - diverged (%d) — run with --resolve or press alt-m:\n' "${#skipped_diverged[@]}"
             for repo in "${skipped_diverged[@]}"; do
                 printf '    - %s\n' "$repo"
             done
@@ -279,31 +372,38 @@ commit_repos() {
     local total=${#repos_to_commit[@]}
     local current=0
 
-    if [ "$total" -eq 0 ]; then
+    if (( total == 0 )); then
         echo "No repositories selected."
         return
     fi
 
     for repo_path in "${repos_to_commit[@]}"; do
-        cd "$repo_path"
-        local repo_name=$(basename "$repo_path")
-        local status=$(get_repo_status "$repo_path")
+        local repo_name status
+        repo_name=$(basename "$repo_path")
+        status=$(get_repo_status "$repo_path")
 
         current=$((current + 1))
         printf '[%d/%d] Committing %s\n' "$current" "$total" "$repo_name"
 
+        # Safety guard: never auto-commit a repo with unresolved conflicts
+        if [[ "$status" == "conflict" ]]; then
+            printf '  ⚠ Skipping %s: unresolved merge/rebase conflicts!\n' "$repo_name"
+            failed+=("$repo_name (unresolved conflicts)")
+            continue
+        fi
+
         # Only commit dirty repos
-        if [ "$status" = "dirty" ]; then
+        if [[ "$status" == "dirty" ]]; then
             # Stage all changes
-            git add -A
+            git -C "$repo_path" add -A
 
             # Create commit message
             local commit_msg="Update $repo_name: $(date '+%Y-%m-%d')"
 
             # Attempt commit
-            if git commit -m "$commit_msg" >/dev/null 2>&1; then
+            if git -C "$repo_path" commit -m "$commit_msg" >/dev/null 2>&1; then
                 # Attempt push
-                if git push >/dev/null 2>&1; then
+                if git -C "$repo_path" push >/dev/null 2>&1; then
                     committed=$((committed + 1))
                 else
                     # Commit succeeded but push failed
@@ -319,12 +419,527 @@ commit_repos() {
     printf '\nCommit Summary\n'
     printf '  Committed: %d\n' "$committed"
 
-    if [ ${#failed[@]} -gt 0 ]; then
+    if (( ${#failed[@]} > 0 )); then
         printf '  Failed (%d):\n' "${#failed[@]}"
         for repo in "${failed[@]}"; do
             printf '    - %s\n' "$repo"
         done
     fi
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# One-Click Merge & Conflict Resolution
+# ─────────────────────────────────────────────────────────────────────────────
+
+continue_git_op() {
+    local repo_path="$1"
+    local op_state="$2"
+
+    case "$op_state" in
+    merge)
+        GIT_EDITOR=true git -C "$repo_path" merge --continue
+        ;;
+    rebase)
+        GIT_EDITOR=true git -C "$repo_path" rebase --continue
+        ;;
+    cherry-pick)
+        GIT_EDITOR=true git -C "$repo_path" cherry-pick --continue
+        ;;
+    revert)
+        GIT_EDITOR=true git -C "$repo_path" revert --continue
+        ;;
+    *)
+        return 0
+        ;;
+    esac
+}
+
+abort_git_op() {
+    local repo_path="$1"
+    local op_state="$2"
+
+    case "$op_state" in
+    merge)
+        git -C "$repo_path" merge --abort
+        ;;
+    rebase)
+        git -C "$repo_path" rebase --abort
+        ;;
+    cherry-pick)
+        git -C "$repo_path" cherry-pick --abort
+        ;;
+    revert)
+        git -C "$repo_path" revert --abort
+        ;;
+    *)
+        printf 'No active merge/rebase/cherry-pick/revert operation to abort.\n'
+        return 1
+        ;;
+    esac
+}
+
+resolve_single_file_side() {
+    local repo_path="$1"
+    local rel_file="$2"
+    local side="$3"       # "local" or "remote"
+    local op_state="$4"
+
+    # During rebase, git's --ours is upstream (remote) and --theirs is local commit.
+    local git_side
+    if [[ "$op_state" == "rebase" ]]; then
+        if [[ "$side" == "local" ]]; then
+            git_side="--theirs"
+        else
+            git_side="--ours"
+        fi
+    else
+        if [[ "$side" == "local" ]]; then
+            git_side="--ours"
+        else
+            git_side="--theirs"
+        fi
+    fi
+
+    if git -C "$repo_path" checkout "$git_side" -- "$rel_file" 2>/dev/null; then
+        git -C "$repo_path" add -- "$rel_file"
+        return 0
+    fi
+
+    # Handle delete/modify conflicts where the chosen side deleted the file
+    if git -C "$repo_path" rm --quiet -- "$rel_file" 2>/dev/null; then
+        return 0
+    fi
+
+    return 1
+}
+
+edit_conflict_file() {
+    local repo_path="$1"
+    local rel_file="$2"
+    local abs_file="$repo_path/$rel_file"
+    local editor="${EDITOR:-nvim}"
+
+    if command -v nvim >/dev/null 2>&1 && [[ "$editor" == *nvim* || "$editor" == *vim* ]]; then
+        local first_line
+        first_line=$(grep -n -m1 '^<<<<<<<' "$abs_file" 2>/dev/null | cut -d: -f1 || true)
+        if [[ -n "$first_line" ]]; then
+            "$editor" "+${first_line}" "$abs_file"
+        else
+            "$editor" "$abs_file"
+        fi
+    elif git -C "$repo_path" config --get merge.tool >/dev/null 2>&1; then
+        git -C "$repo_path" mergetool -- "$rel_file"
+    else
+        "$editor" "$abs_file"
+    fi
+
+    # Auto-stage if conflict markers were completely removed
+    if [[ -f "$abs_file" ]] && ! grep -q -E '^(<<<<<<<|=======|>>>>>>>)' "$abs_file" 2>/dev/null; then
+        git -C "$repo_path" add -- "$rel_file"
+        printf '✓ No conflict markers left in %s — auto-staged.\n' "$rel_file"
+        sleep 0.5
+    fi
+}
+
+fzf_conflict_file_preview() {
+    cat <<'EOF'
+bash -c '
+repo="$1"
+rel="$2"
+op="$3"
+abs="$repo/$rel"
+
+printf "File: %s\nOperation: %s\n" "$rel" "${op:-working-tree conflict}"
+if [ -f "$abs" ]; then
+    hunks=$(grep -c "^<<<<<<<" "$abs" 2>/dev/null || echo 0)
+    printf "Conflict hunks: %s\n\n" "$hunks"
+    grep -n -C 4 -E "^(<<<<<<<|=======|>>>>>>>)" "$abs" 2>/dev/null | head -120 || head -60 "$abs"
+else
+    printf "\n(File deleted on one side — use alt-o for local or alt-t for remote)\n"
+    git -C "$repo" status --short -- "$rel" 2>/dev/null || true
+fi
+' _ {1} {2} {3}
+EOF
+}
+
+resolve_conflict_files() {
+    local repo_path="$1"
+    local repo_name
+    repo_name=$(basename "$repo_path")
+    local preview_cmd
+    preview_cmd=$(fzf_conflict_file_preview)
+
+    while true; do
+        local op_state
+        op_state=$(get_git_op_state "$repo_path")
+        local -a conflicted_files=()
+        mapfile -t conflicted_files < <(git -C "$repo_path" diff --name-only --diff-filter=U 2>/dev/null)
+
+        if (( ${#conflicted_files[@]} == 0 )); then
+            if [[ -n "$op_state" ]]; then
+                clear
+                printf 'All conflicts resolved in %s! Finishing %s...\n' "$repo_name" "$op_state"
+                set +e
+                continue_git_op "$repo_path" "$op_state"
+                local cont_code=$?
+                set -e
+
+                if (( cont_code != 0 )); then
+                    # Rebase may have moved to the next conflicting commit
+                    if has_unmerged_files "$repo_path"; then
+                        printf 'Next commit in %s has conflicts — continuing resolver...\n' "$op_state"
+                        sleep 0.8
+                        continue
+                    fi
+                    printf '⚠ Could not auto-continue %s. Opening lazygit or check manually.\n' "$op_state"
+                    pause_for_user
+                    return 1
+                fi
+
+                printf '✓ %s completed cleanly in %s!\n' "$op_state" "$repo_name"
+            fi
+
+            # Offer/run push if now ahead of upstream
+            if [[ "$(get_repo_status "$repo_path")" == "ahead" ]]; then
+                printf 'Pushing %s...\n' "$repo_name"
+                if git -C "$repo_path" push; then
+                    printf '✓ Pushed %s — now clean!\n' "$repo_name"
+                else
+                    printf '⚠ Push failed for %s.\n' "$repo_name"
+                fi
+            fi
+            return 0
+        fi
+
+        if ! command -v fzf >/dev/null 2>&1; then
+            printf 'Conflicted files in %s:\n' "$repo_name"
+            printf '  - %s\n' "${conflicted_files[@]}"
+            printf 'Install fzf for interactive one-click conflict resolution.\n'
+            return 1
+        fi
+
+        local header
+        header="enter: edit | alt-o: keep local | alt-t: keep remote | alt-O: ALL local | alt-T: ALL remote | alt-l: lazygit | alt-a: abort | esc: back"
+
+        local result
+        if ! result=$(
+            for f in "${conflicted_files[@]}"; do
+                printf '%s\t%s\t%s\t💥  %s\n' "$repo_path" "$f" "$op_state" "$f"
+            done | fzf \
+                --height=100% \
+                --layout=reverse \
+                --border \
+                --delimiter=$'\t' \
+                --with-nth=4 \
+                --expect=enter,alt-o,alt-t,alt-O,alt-T,alt-l,alt-a \
+                --header="$header" \
+                --prompt="conflict(${repo_name}:${op_state:-unmerged})> " \
+                --preview="$preview_cmd" \
+                --preview-window="right,60%,border-left"
+        ); then
+            return 1
+        fi
+
+        local key line
+        key=$(printf '%s\n' "$result" | sed -n '1p')
+        line=$(printf '%s\n' "$result" | sed -n '2p')
+        if [[ -z "$line" ]]; then
+            line="$key"
+            key="enter"
+        fi
+
+        local _r rel_file _op _disp
+        IFS=$'\t' read -r _r rel_file _op _disp <<<"$line"
+
+        case "$key" in
+        alt-o)
+            resolve_single_file_side "$repo_path" "$rel_file" "local" "$op_state" || true
+            ;;
+        alt-t)
+            resolve_single_file_side "$repo_path" "$rel_file" "remote" "$op_state" || true
+            ;;
+        alt-O)
+            clear
+            if confirm_yes_no "Keep LOCAL version for all ${#conflicted_files[@]} conflicted files in $repo_name?"; then
+                for f in "${conflicted_files[@]}"; do
+                    resolve_single_file_side "$repo_path" "$f" "local" "$op_state" || true
+                done
+            fi
+            ;;
+        alt-T)
+            clear
+            if confirm_yes_no "Keep REMOTE version for all ${#conflicted_files[@]} conflicted files in $repo_name?"; then
+                for f in "${conflicted_files[@]}"; do
+                    resolve_single_file_side "$repo_path" "$f" "remote" "$op_state" || true
+                done
+            fi
+            ;;
+        alt-l)
+            clear
+            if command -v lazygit >/dev/null 2>&1; then
+                (cd "$repo_path" && lazygit)
+            else
+                printf 'lazygit is not installed.\n'
+                pause_for_user
+            fi
+            ;;
+        alt-a)
+            clear
+            if confirm_yes_no "Abort ${op_state:-operation} in $repo_name?"; then
+                abort_git_op "$repo_path" "$op_state" || true
+                printf 'Aborted.\n'
+                sleep 0.6
+                return 0
+            fi
+            ;;
+        enter | "")
+            clear
+            edit_conflict_file "$repo_path" "$rel_file"
+            ;;
+        esac
+    done
+}
+
+# One-click merge (or rebase) + push for a diverged repo.
+# Most diverged repos merge cleanly without conflicts; if a conflict occurs,
+# seamlessly drops into resolve_conflict_files.
+auto_merge_repo() {
+    local repo_path="$1"
+    local strategy="${2:-$MERGE_STRATEGY}"
+    local repo_name
+    repo_name=$(basename "$repo_path")
+    local status
+    status=$(get_repo_status "$repo_path")
+
+    if [[ "$status" == "conflict" ]]; then
+        resolve_conflict_files "$repo_path"
+        return $?
+    fi
+
+    if [[ "$status" == "behind" ]]; then
+        printf 'Pulling %s...\n' "$repo_name"
+        if git -C "$repo_path" pull --no-edit; then
+            printf '✓ %s is now up to date.\n' "$repo_name"
+            return 0
+        fi
+        if [[ "$(get_repo_status "$repo_path")" == "conflict" ]]; then
+            resolve_conflict_files "$repo_path"
+            return $?
+        fi
+        return 1
+    fi
+
+    if [[ "$status" == "ahead" ]]; then
+        printf 'Pushing %s...\n' "$repo_name"
+        if git -C "$repo_path" push; then
+            printf '✓ %s pushed cleanly.\n' "$repo_name"
+            return 0
+        fi
+        return 1
+    fi
+
+    if [[ "$status" != "diverged" ]]; then
+        printf '%s is %s (no merge needed).\n' "$repo_name" "$status"
+        return 0
+    fi
+
+    printf 'Syncing diverged repo %s (%s)...\n' "$repo_name" "$strategy"
+    set +e
+    if [[ "$strategy" == "rebase" ]]; then
+        git -C "$repo_path" pull --rebase
+    else
+        git -C "$repo_path" pull --no-rebase --no-edit
+    fi
+    local pull_code=$?
+    set -e
+
+    if (( pull_code == 0 )) && [[ "$(get_repo_status "$repo_path")" != "conflict" ]]; then
+        printf '✓ Merged cleanly! Pushing %s...\n' "$repo_name"
+        if git -C "$repo_path" push; then
+            printf '✓ %s merged and pushed — now clean!\n' "$repo_name"
+            return 0
+        else
+            printf '⚠ Merged cleanly, but push failed for %s.\n' "$repo_name"
+            return 1
+        fi
+    fi
+
+    if [[ "$(get_repo_status "$repo_path")" == "conflict" ]]; then
+        printf '⚠ %s hit merge conflicts — launching conflict resolver...\n' "$repo_name"
+        sleep 0.6
+        resolve_conflict_files "$repo_path"
+        return $?
+    fi
+
+    printf '⚠ Pull failed for %s.\n' "$repo_name"
+    return 1
+}
+
+auto_merge_all_diverged() {
+    local -a diverged_list=()
+    local -a conflict_list=()
+    local i
+
+    for i in "${!statuses[@]}"; do
+        case "${statuses[$i]}" in
+        diverged) diverged_list+=("${paths[$i]}") ;;
+        conflict) conflict_list+=("${paths[$i]}") ;;
+        esac
+    done
+
+    if (( ${#diverged_list[@]} == 0 && ${#conflict_list[@]} == 0 )); then
+        echo "No diverged or conflicted repositories found."
+        return 0
+    fi
+
+    local merged_clean=0
+    local resolved_conflicts=0
+    local failed_repos=()
+    local total=$(( ${#diverged_list[@]} + ${#conflict_list[@]} ))
+    local current=0
+
+    for repo_path in "${diverged_list[@]}"; do
+        current=$((current + 1))
+        local repo_name
+        repo_name=$(basename "$repo_path")
+        printf '\n[%d/%d] %s (diverged)\n' "$current" "$total" "$repo_name"
+
+        set +e
+        if [[ "$MERGE_STRATEGY" == "rebase" ]]; then
+            git -C "$repo_path" pull --rebase
+        else
+            git -C "$repo_path" pull --no-rebase --no-edit
+        fi
+        local code=$?
+        set -e
+
+        if (( code == 0 )) && [[ "$(get_repo_status "$repo_path")" != "conflict" ]]; then
+            if git -C "$repo_path" push; then
+                printf '  ✓ Merged and pushed cleanly\n'
+                merged_clean=$((merged_clean + 1))
+            else
+                printf '  ⚠ Merged cleanly, but push failed\n'
+                failed_repos+=("$repo_name (push failed)")
+            fi
+        elif [[ "$(get_repo_status "$repo_path")" == "conflict" ]]; then
+            printf '  ⚠ Hit conflicts — queued for interactive resolution\n'
+            conflict_list+=("$repo_path")
+        else
+            failed_repos+=("$repo_name")
+        fi
+    done
+
+    for repo_path in "${conflict_list[@]}"; do
+        local repo_name
+        repo_name=$(basename "$repo_path")
+        printf '\nResolving conflicts in %s...\n' "$repo_name"
+        if resolve_conflict_files "$repo_path"; then
+            resolved_conflicts=$((resolved_conflicts + 1))
+        else
+            failed_repos+=("$repo_name (unresolved)")
+        fi
+    done
+
+    printf '\nMerge / Conflict Summary\n'
+    printf '  Auto-merged & pushed cleanly: %d\n' "$merged_clean"
+    printf '  Conflicts resolved:           %d\n' "$resolved_conflicts"
+    if (( ${#failed_repos[@]} > 0 )); then
+        printf '  Needs attention (%d):\n' "${#failed_repos[@]}"
+        for r in "${failed_repos[@]}"; do
+            printf '    - %s\n' "$r"
+        done
+    fi
+}
+
+resolve_repo_menu() {
+    local repo_path="$1"
+    local repo_name status
+    repo_name=$(basename "$repo_path")
+    status=$(get_repo_status "$repo_path")
+
+    case "$status" in
+    conflict)
+        resolve_conflict_files "$repo_path"
+        pause_for_user
+        rescan
+        ;;
+    behind | ahead)
+        run_and_rescan auto_merge_repo "$repo_path"
+        ;;
+    diverged)
+        local preview_cmd
+        preview_cmd=$(cat <<'EOF'
+bash -c '
+repo="$1"
+printf "Diverged commits (< local | > remote):\n\n"
+git -C "$repo" log --left-right --oneline --graph -20 HEAD...@{u} 2>/dev/null || true
+printf "\nFiles differing between local and remote:\n"
+git -C "$repo" diff --stat HEAD...@{u} 2>/dev/null | tail -20 || true
+' _ {3}
+EOF
+)
+        local result
+        if ! result=$(
+            {
+                printf 'merge\t🔀  Merge & push (git pull --no-rebase --no-edit && push)\t%s\n' "$repo_path"
+                printf 'rebase\t📐  Rebase & push (git pull --rebase && push)\t%s\n' "$repo_path"
+                printf 'force_push\t⬆   Keep local (git push --force-with-lease)\t%s\n' "$repo_path"
+                printf 'reset_remote\t⬇   Reset to remote (git reset --hard @{u})\t%s\n' "$repo_path"
+                printf 'lazygit\t🧰  Open in lazygit\t%s\n' "$repo_path"
+            } | fzf \
+                --height=85% \
+                --layout=reverse \
+                --border \
+                --delimiter=$'\t' \
+                --with-nth=2 \
+                --prompt="merge(${repo_name})> " \
+                --header="enter: run action | esc: cancel" \
+                --preview="$preview_cmd" \
+                --preview-window="right,55%,border-left"
+        ); then
+            return 0
+        fi
+
+        local action _label _path
+        IFS=$'\t' read -r action _label _path <<<"$result"
+
+        clear
+        case "$action" in
+        merge)
+            auto_merge_repo "$repo_path" "merge"
+            pause_for_user
+            rescan
+            ;;
+        rebase)
+            auto_merge_repo "$repo_path" "rebase"
+            pause_for_user
+            rescan
+            ;;
+        force_push)
+            if confirm_yes_no "Force-push local commits with lease for $repo_name?"; then
+                git -C "$repo_path" push --force-with-lease || true
+                pause_for_user
+                rescan
+            fi
+            ;;
+        reset_remote)
+            if confirm_yes_no "HARD RESET $repo_name to remote (@{u})? Local commits will be lost!"; then
+                git -C "$repo_path" reset --hard '@{u}' || true
+                pause_for_user
+                rescan
+            fi
+            ;;
+        lazygit)
+            open_repo "$repo_path"
+            ;;
+        esac
+        ;;
+    *)
+        clear
+        printf '%s is %s (nothing to merge or resolve).\n' "$repo_name" "$status"
+        pause_for_user
+        ;;
+    esac
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -507,7 +1122,7 @@ sync_dotfiles() {
     local -a newly_changed
 
     for file in "${local_changes[@]}"; do
-        if printf '%s\n' "${DOTFILES_CUSTOM_FILES[@]}" | grep -q "^$file$"; then
+        if printf '%s\n' "${DOTFILES_CUSTOM_FILES[@]}" | grep -Fxq "$file"; then
             already_custom+=("$file")
         else
             newly_changed+=("$file")
@@ -580,7 +1195,12 @@ sync_dotfiles() {
 
     # Pop stash if we stashed
     if [ $stashed -eq 1 ]; then
-        git stash pop 2>/dev/null || printf '  ⚠ Stash pop had conflicts; resolve manually\n'
+        if ! git stash pop 2>/dev/null; then
+            printf '  ⚠ Stash pop had conflicts\n'
+            if has_unmerged_files "$dotfiles_dir"; then
+                resolve_conflict_files "$dotfiles_dir" || printf '  ⚠ Resolve remaining conflicts manually\n'
+            fi
+        fi
     fi
 
     printf '\n✓ Dotfiles sync complete on %s\n' "$DOTFILES_BRANCH"
@@ -668,22 +1288,49 @@ show_dotfiles_hosts() {
 
 fetch_all_repos() {
     local total=${#paths[@]}
-    local current=0
+    local max_jobs="$FETCH_JOBS"
+    (( max_jobs < 1 )) && max_jobs=1
 
+    local tmp_dir="$CACHE_DIR/fetch_tmp_$$"
+    mkdir -p "$tmp_dir"
+
+    if [[ "$JSON_MODE" -eq 0 ]]; then
+        printf 'Fetching %d repositories (up to %d in parallel)...\n' "$total" "$max_jobs" >&2
+    fi
+
+    local running=0
+    local i
     for i in "${!paths[@]}"; do
-        repo_path="${paths[$i]}"
-        repo_name=$(basename "$repo_path")
-        current=$((current + 1))
+        local repo_path="${paths[$i]}"
+        (
+            set +e
+            local out
+            out=$(git -C "$repo_path" fetch --quiet 2>&1)
+            local rc=$?
+            printf '%s' "$rc" >"$tmp_dir/$i.rc"
+            if (( rc != 0 )); then
+                printf '%s' "$out" >"$tmp_dir/$i.err"
+            fi
+        ) &
+        running=$((running + 1))
+        if (( running >= max_jobs )); then
+            wait -n 2>/dev/null || wait
+            running=$((running - 1))
+        fi
+    done
+    wait
 
-        if [ "$JSON_MODE" -eq 0 ]; then
-            printf '[%d/%d] Fetching %s\n' "$current" "$total" "$repo_name" >&2
+    # Collect results and re-evaluate status for repos that fetched cleanly
+    for i in "${!paths[@]}"; do
+        local repo_path="${paths[$i]}"
+        local rc=0
+        if [[ -f "$tmp_dir/$i.rc" ]]; then
+            rc=$(<"$tmp_dir/$i.rc")
         fi
 
-        set +e
-        output=$(git -C "$repo_path" fetch --quiet 2>&1)
-        exit_code=$?
-        set -e
-        if [ $exit_code -ne 0 ]; then
+        if (( rc != 0 )); then
+            local output=""
+            [[ -f "$tmp_dir/$i.err" ]] && output=$(<"$tmp_dir/$i.err")
             statuses[$i]="fetch_failed"
             fetch_error_msgs[$i]="$output"
             {
@@ -691,8 +1338,13 @@ fetch_all_repos() {
                 echo "$output"
                 echo ""
             } >>"$FETCH_LOG"
+        else
+            # Refresh status now that remote tracking refs are updated
+            statuses[$i]=$(get_repo_status "$repo_path")
         fi
     done
+
+    rm -rf "$tmp_dir"
 }
 
 normalize_exclude() {
@@ -810,7 +1462,7 @@ is_valid_git_repo() {
 }
 
 emit_empty_json_summary() {
-    echo '{"overall_status": "clean", "status_counts": {"clean": 0, "dirty": 0, "ahead": 0, "behind": 0, "diverged": 0, "uninitialized": 0, "fetch_failed": 0}, "repos": []}'
+    echo '{"overall_status": "clean", "status_counts": {"clean": 0, "dirty": 0, "ahead": 0, "behind": 0, "diverged": 0, "conflict": 0, "uninitialized": 0, "fetch_failed": 0}, "repos": []}'
 }
 
 # Find all git repositories in home directory
@@ -867,6 +1519,12 @@ if [ "$FIRST_ARG" = "--commit" ]; then
     COMMIT_TARGET="$SECOND_ARG"
 fi
 
+# Check for resolve/conflicts mode
+RESOLVE_MODE=0
+if [[ "$FIRST_ARG" == "--resolve" || "$FIRST_ARG" == "--conflicts" ]]; then
+    RESOLVE_MODE=1
+fi
+
 # Check for dotfiles sync mode
 DOTFILES_MODE=0
 DOTFILES_DIR="${HOME}/dotfiles"
@@ -875,7 +1533,7 @@ if [ "$FIRST_ARG" = "--dotfiles" ]; then
 fi
 
 INTERACTIVE_MODE=1
-if [ "$JSON_MODE" -eq 1 ] || [ "$FIRST_ARG" = "--sync" ] || [ "$FIRST_ARG" = "-s" ] || [ "$COMMIT_MODE" -eq 1 ] || [ "$DOTFILES_MODE" -eq 1 ]; then
+if [ "$JSON_MODE" -eq 1 ] || [ "$FIRST_ARG" = "--sync" ] || [ "$FIRST_ARG" = "-s" ] || [ "$COMMIT_MODE" -eq 1 ] || [ "$RESOLVE_MODE" -eq 1 ] || [ "$DOTFILES_MODE" -eq 1 ]; then
     INTERACTIVE_MODE=0
 fi
 
@@ -987,42 +1645,91 @@ if [ "$JSON_MODE" -eq 1 ]; then
         [ahead]=0
         [behind]=0
         [diverged]=0
+        [conflict]=0
         [uninitialized]=0
         [fetch_failed]=0
     )
     for status in "${statuses[@]}"; do
-        if [ -n "$status" ]; then
+        if [[ -n "$status" ]]; then
             status_counts[$status]=$((${status_counts[$status]} + 1))
         fi
     done
 
-    json_output="{\"overall_status\": \"$overall_status\", \"status_counts\": {\"clean\": ${status_counts[clean]}, \"dirty\": ${status_counts[dirty]}, \"ahead\": ${status_counts[ahead]}, \"behind\": ${status_counts[behind]}, \"diverged\": ${status_counts[diverged]}, \"uninitialized\": ${status_counts[uninitialized]}, \"fetch_failed\": ${status_counts[fetch_failed]}}, \"repos\": ["
-
-    first=true
-    for i in "${!repos[@]}"; do
-        if [ "${statuses[$i]}" != "clean" ]; then
-            if [ "$first" = true ]; then
-                first=false
-            else
-                json_output="$json_output,"
+    if command -v jq >/dev/null 2>&1; then
+        repos_json="[]"
+        non_clean_lines=""
+        for i in "${!repos[@]}"; do
+            if [[ "${statuses[$i]}" != "clean" ]]; then
+                non_clean_lines+="$(jq -nc \
+                    --arg name "${repos[$i]}" \
+                    --arg path "${paths[$i]}" \
+                    --arg status "${statuses[$i]}" \
+                    '{name: $name, path: $path, status: $status}')"$'\n'
             fi
-
-            repo_name_escaped=$(echo "${repos[$i]}" | sed 's/"/\\"/g')
-            repo_path_escaped=$(echo "${paths[$i]}" | sed 's/"/\\"/g')
-
-            json_output="$json_output{\"name\": \"$repo_name_escaped\", \"path\": \"$repo_path_escaped\", \"status\": \"${statuses[$i]}\"}"
+        done
+        if [[ -n "$non_clean_lines" ]]; then
+            repos_json=$(printf '%s' "$non_clean_lines" | jq -sc '.')
         fi
-    done
 
-    json_output="$json_output]}"
+        jq -nc \
+            --arg overall "$overall_status" \
+            --argjson clean "${status_counts[clean]}" \
+            --argjson dirty "${status_counts[dirty]}" \
+            --argjson ahead "${status_counts[ahead]}" \
+            --argjson behind "${status_counts[behind]}" \
+            --argjson diverged "${status_counts[diverged]}" \
+            --argjson conflict "${status_counts[conflict]}" \
+            --argjson uninitialized "${status_counts[uninitialized]}" \
+            --argjson fetch_failed "${status_counts[fetch_failed]}" \
+            --argjson repos "$repos_json" \
+            '{
+                overall_status: $overall,
+                status_counts: {
+                    clean: $clean,
+                    dirty: $dirty,
+                    ahead: $ahead,
+                    behind: $behind,
+                    diverged: $diverged,
+                    conflict: $conflict,
+                    uninitialized: $uninitialized,
+                    fetch_failed: $fetch_failed
+                },
+                repos: $repos
+            }'
+    else
+        json_output="{\"overall_status\": \"$overall_status\", \"status_counts\": {\"clean\": ${status_counts[clean]}, \"dirty\": ${status_counts[dirty]}, \"ahead\": ${status_counts[ahead]}, \"behind\": ${status_counts[behind]}, \"diverged\": ${status_counts[diverged]}, \"conflict\": ${status_counts[conflict]}, \"uninitialized\": ${status_counts[uninitialized]}, \"fetch_failed\": ${status_counts[fetch_failed]}}, \"repos\": ["
 
-    echo "$json_output"
+        first=true
+        for i in "${!repos[@]}"; do
+            if [[ "${statuses[$i]}" != "clean" ]]; then
+                if [[ "$first" == true ]]; then
+                    first=false
+                else
+                    json_output="$json_output,"
+                fi
+
+                repo_name_escaped=$(printf '%s' "${repos[$i]}" | sed 's/\\/\\\\/g; s/"/\\"/g')
+                repo_path_escaped=$(printf '%s' "${paths[$i]}" | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+                json_output="$json_output{\"name\": \"$repo_name_escaped\", \"path\": \"$repo_path_escaped\", \"status\": \"${statuses[$i]}\"}"
+            fi
+        done
+
+        json_output="$json_output]}"
+        echo "$json_output"
+    fi
     exit 0
 fi
 
 # Handle sync mode
 if [ "$FIRST_ARG" = "--sync" ] || [ "$FIRST_ARG" = "-s" ]; then
     sync_repos "${paths[@]}"
+    exit 0
+fi
+
+# Handle resolve/conflicts mode
+if [ "$RESOLVE_MODE" -eq 1 ]; then
+    auto_merge_all_diverged
     exit 0
 fi
 
@@ -1125,11 +1832,35 @@ $CLEAN  Clean - No uncommitted changes, up to date with remote
 $DIRTY  Dirty - Has uncommitted changes or untracked files
 $AHEAD  Ahead - Local commits not pushed to remote
 $BEHIND  Behind - Remote has commits not pulled locally
-$DIVERGED  Diverged - Both local and remote have new commits
+$DIVERGED  Diverged - Both local and remote have new commits (press alt-m to merge & push)
+$CONFLICT  Conflict - Unresolved merge/rebase/cherry-pick conflicts (press alt-m to resolve)
 $UNINITIALIZED  Uninitialized - No remote branches configured
 $FETCH_FAILED  Fetch Failed - Could not reach remote
 EOF
     pause_for_user
+}
+
+count_repos_by_status() {
+    local target="$1"
+    local count=0
+    local s
+    for s in "${statuses[@]}"; do
+        if [[ "$s" == "$target" ]]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+
+count_attention_repos() {
+    local count=0
+    local s
+    for s in "${statuses[@]}"; do
+        if [[ "$s" != "clean" ]]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
 }
 
 build_main_items() {
@@ -1139,6 +1870,24 @@ build_main_items() {
     local icon
     local repo_count
     local display
+    local conflict_count diverged_count mergeable_count attention_count
+
+    conflict_count=$(count_repos_by_status "conflict")
+    diverged_count=$(count_repos_by_status "diverged")
+    mergeable_count=$((conflict_count + diverged_count))
+    attention_count=$(count_attention_repos)
+
+    if (( diverged_count > 0 )); then
+        printf 'action\tauto_merge_all\t🔀  Auto-merge & push all diverged (%d)\t-\t-\n' "$diverged_count"
+    fi
+
+    if (( mergeable_count > 0 )); then
+        printf 'action\tresolve_conflicts\t💥  Resolve conflicts / diverged (%d)\t-\t-\n' "$mergeable_count"
+    fi
+
+    if (( attention_count > 0 )); then
+        printf 'action\tneeds_attention\t📌  Needs attention (%d)\t-\t-\n' "$attention_count"
+    fi
 
     if [ "${#paths[@]}" -gt 0 ]; then
         printf 'action\tsync_all\t🔄  Sync all repos\t-\t-\n'
@@ -1163,9 +1912,8 @@ build_main_items() {
         group_list+=("$group")
     done
 
-    if [ "${#group_list[@]}" -gt 0 ]; then
-        IFS=$'\n' group_list=($(sort <<<"${group_list[*]}"))
-        unset IFS
+    if (( ${#group_list[@]} > 0 )); then
+        mapfile -t group_list < <(printf '%s\n' "${group_list[@]}" | sort)
     fi
 
     for group in "${group_list[@]}"; do
@@ -1188,6 +1936,15 @@ status="$4"
 
 if [ "$kind" = "repo" ]; then
     printf "Path: %s\nStatus: %s\n\n" "$path" "$status"
+    if [ "$status" = "conflict" ]; then
+        printf "Conflicted files (press alt-m to resolve):\n"
+        git -C "$path" diff --name-only --diff-filter=U 2>/dev/null | sed "s/^/  💥 /" || true
+        printf "\n"
+    elif [ "$status" = "diverged" ]; then
+        printf "Diverged commits (< local | > remote) — press alt-m to merge & push:\n"
+        git -C "$path" log --left-right --oneline -10 HEAD...@{u} 2>/dev/null || true
+        printf "\n"
+    fi
     git -C "$path" status --short --branch 2>/dev/null || true
     printf "\nRecent commits:\n"
     git -C "$path" log --oneline -5 2>/dev/null || true
@@ -1199,12 +1956,16 @@ if [ "$kind" = "group" ]; then
     printf "Enter opens this group.\n"
     printf "alt-s syncs this group.\n"
     printf "alt-d commits dirty repos in this group.\n"
+    printf "alt-m merges/resolves diverged & conflicted repos.\n"
     exit 0
 fi
 
 case "$id" in
-    sync_all) echo "Pull repositories that are behind. Dirty and diverged repos are skipped." ;;
-    commit_dirty) echo "Commit and push all repositories currently marked dirty." ;;
+    auto_merge_all) echo "One-click merge & push for all diverged repos. Clean merges push automatically; any real conflict opens the interactive conflict resolver." ;;
+    resolve_conflicts) echo "Pick a diverged or conflicted repo to merge, rebase, or resolve conflicts file-by-file." ;;
+    needs_attention) echo "Flat list of all non-clean repos across every directory, sorted by urgency." ;;
+    sync_all) echo "Pull repositories that are behind. Dirty, diverged, and conflicted repos are skipped." ;;
+    commit_dirty) echo "Commit and push all repositories currently marked dirty (conflicted repos are protected)." ;;
     dotfiles) echo "Sync dotfiles with per-host git branching. Auto-discovers customizations." ;;
     dotfiles_hosts) echo "View which hosts map to which git branches (reference)." ;;
     dotfiles_config) echo "Manually edit list of per-host custom files." ;;
@@ -1224,7 +1985,7 @@ show_main_menu() {
     local header
     local preview_cmd
 
-    header="enter: open group/select | alt-s: sync group | alt-a: sync all | alt-d: commit dirty group | alt-p: commit all dirty | alt-x: invalid | alt-e: excludes | ctrl-r: rescan"
+    header="enter: open/select | alt-m: merge/resolve | alt-s: sync group | alt-a: sync all | alt-d: commit group | alt-p: commit all | ctrl-r: rescan"
     preview_cmd=$(fzf_main_preview)
 
     while true; do
@@ -1236,7 +1997,7 @@ show_main_menu() {
             --border \
             --delimiter=$'\t' \
             --with-nth=3 \
-            --expect=enter,alt-s,alt-a,alt-d,alt-p,alt-x,alt-e,ctrl-r \
+            --expect=enter,alt-m,alt-s,alt-a,alt-d,alt-p,alt-x,alt-e,ctrl-r \
             --header="$header" \
             --prompt="repos> " \
             --preview="$preview_cmd" \
@@ -1265,6 +2026,9 @@ show_main_menu() {
         case "$key" in
         ctrl-r)
             rescan
+            ;;
+        alt-m)
+            show_resolve_picker
             ;;
         alt-a)
             run_and_rescan sync_repos "${paths[@]}"
@@ -1306,6 +2070,15 @@ handle_main_selection() {
     fi
 
     case "$item_id" in
+    auto_merge_all)
+        run_and_rescan auto_merge_all_diverged
+        ;;
+    resolve_conflicts)
+        show_resolve_picker
+        ;;
+    needs_attention)
+        show_attention_repos
+        ;;
     sync_all)
         run_and_rescan sync_repos "${paths[@]}"
         ;;
@@ -1337,6 +2110,177 @@ handle_main_selection() {
         rescan
         ;;
     esac
+}
+
+show_resolve_picker() {
+    local -a target_indices=()
+    local i
+    for i in "${!statuses[@]}"; do
+        if [[ "${statuses[$i]}" == "conflict" || "${statuses[$i]}" == "diverged" ]]; then
+            target_indices+=("$i")
+        fi
+    done
+
+    if (( ${#target_indices[@]} == 0 )); then
+        clear
+        echo "No conflicted or diverged repositories found."
+        pause_for_user
+        return
+    fi
+
+    # If only one repo needs merge/conflict resolution, jump straight into it!
+    if (( ${#target_indices[@]} == 1 )); then
+        resolve_repo_menu "${paths[${target_indices[0]}]}"
+        return
+    fi
+
+    local preview_cmd
+    preview_cmd=$(fzf_main_preview)
+
+    while true; do
+        local result
+        if ! result=$(
+            {
+                printf 'action\tauto_merge_all\t🔀  Auto-merge & push all diverged\t-\t-\n'
+                printf 'action\tback\t←  Back\t-\t-\n'
+                for i in "${target_indices[@]}"; do
+                    local icon display
+                    icon=$(get_status_icon_plain "${statuses[$i]}")
+                    display=$(printf '%s  %-30s %-14s %s' \
+                        "$icon" "${repos[$i]}" "[${statuses[$i]}]" "${paths[$i]}")
+                    printf 'repo\t%s\t%s\t%s\t%s\n' "$i" "$display" "${paths[$i]}" "${statuses[$i]}"
+                done
+            } | fzf \
+                --ansi \
+                --height=100% \
+                --layout=reverse \
+                --border \
+                --delimiter=$'\t' \
+                --with-nth=3 \
+                --expect=enter,alt-m,ctrl-r \
+                --header="enter/alt-m: merge or resolve selected | ctrl-r: rescan | esc: back" \
+                --prompt="resolve> " \
+                --preview="$preview_cmd" \
+                --preview-window="right,55%,border-left"
+        ); then
+            return
+        fi
+
+        local key line
+        key=$(printf '%s\n' "$result" | sed -n '1p')
+        line=$(printf '%s\n' "$result" | sed -n '2p')
+        if [[ -z "$line" ]]; then
+            line="$key"
+            key="enter"
+        fi
+
+        local kind item_id display selected_path selected_status
+        IFS=$'\t' read -r kind item_id display selected_path selected_status <<<"$line"
+
+        case "$key" in
+        ctrl-r)
+            rescan
+            ;;
+        enter | alt-m | "")
+            if [[ "$kind" == "action" && "$item_id" == "back" ]]; then
+                return
+            elif [[ "$kind" == "action" && "$item_id" == "auto_merge_all" ]]; then
+                run_and_rescan auto_merge_all_diverged
+            elif [[ "$kind" == "repo" ]]; then
+                resolve_repo_menu "$selected_path"
+            fi
+            ;;
+        esac
+    done
+}
+
+build_attention_items() {
+    local i prio icon display
+    local -a sorted_lines=()
+
+    printf 'action\tback\t←  Back to groups\t-\t-\n'
+
+    for i in "${!statuses[@]}"; do
+        if [[ "${statuses[$i]}" != "clean" ]]; then
+            prio=$(get_status_priority "${statuses[$i]}")
+            icon=$(get_status_icon_plain "${statuses[$i]}")
+            display=$(printf '%s  %-30s %-14s %s' \
+                "$icon" "${repos[$i]}" "[${statuses[$i]}]" "${paths[$i]}")
+            sorted_lines+=("$(printf '%d\trepo\t%s\t%s\t%s\t%s' \
+                "$prio" "$i" "$display" "${paths[$i]}" "${statuses[$i]}")")
+        fi
+    done
+
+    if (( ${#sorted_lines[@]} > 0 )); then
+        printf '%s\n' "${sorted_lines[@]}" | sort -t$'\t' -k1,1n -k3,3 | cut -f2-
+    fi
+}
+
+show_attention_repos() {
+    local header preview_cmd
+    header="enter: open lazygit | alt-m: merge/resolve | alt-s: sync | alt-d: commit | ctrl-r: rescan | esc: back"
+    preview_cmd=$(fzf_main_preview)
+
+    while true; do
+        local result
+        if ! result=$(build_attention_items | fzf \
+            --ansi \
+            --height=100% \
+            --layout=reverse \
+            --border \
+            --delimiter=$'\t' \
+            --with-nth=3 \
+            --expect=enter,alt-m,alt-s,alt-d,ctrl-r \
+            --header="$header" \
+            --prompt="attention> " \
+            --preview="$preview_cmd" \
+            --preview-window="right,55%,border-left"); then
+            return
+        fi
+
+        local key line
+        key=$(printf '%s\n' "$result" | sed -n '1p')
+        line=$(printf '%s\n' "$result" | sed -n '2p')
+        if [[ -z "$line" ]]; then
+            line="$key"
+            key="enter"
+        fi
+
+        local kind item_id display selected_path selected_status
+        IFS=$'\t' read -r kind item_id display selected_path selected_status <<<"$line"
+
+        case "$key" in
+        ctrl-r)
+            rescan
+            ;;
+        alt-m)
+            if [[ "$kind" == "repo" ]]; then
+                resolve_repo_menu "$selected_path"
+            fi
+            ;;
+        alt-s)
+            if [[ "$kind" == "repo" ]]; then
+                run_and_rescan sync_repos "$selected_path"
+            fi
+            ;;
+        alt-d)
+            if [[ "$kind" == "repo" ]]; then
+                run_commit_selected_repo "$selected_path" "$selected_status"
+            fi
+            ;;
+        enter | "")
+            if [[ "$kind" == "action" && "$item_id" == "back" ]]; then
+                return
+            elif [[ "$kind" == "repo" ]]; then
+                if [[ "$selected_status" == "conflict" ]]; then
+                    resolve_repo_menu "$selected_path"
+                else
+                    open_repo "$selected_path"
+                fi
+            fi
+            ;;
+        esac
+    done
 }
 
 build_group_paths() {
@@ -1418,7 +2362,7 @@ show_group_repos() {
     local header
     local preview_cmd
 
-    header="enter: open/select | alt-s: sync selected | alt-a: sync group | alt-d: commit selected | alt-p: commit dirty group | ctrl-r: rescan | esc: groups"
+    header="enter: open/resolve | alt-m: merge/resolve | alt-s: sync | alt-a: sync group | alt-d: commit | alt-p: commit group | ctrl-r: rescan | esc: groups"
     preview_cmd=$(fzf_main_preview)
 
     while true; do
@@ -1430,7 +2374,7 @@ show_group_repos() {
             --border \
             --delimiter=$'\t' \
             --with-nth=3 \
-            --expect=enter,alt-s,alt-a,alt-d,alt-p,ctrl-r \
+            --expect=enter,alt-m,alt-s,alt-a,alt-d,alt-p,ctrl-r \
             --header="$header" \
             --prompt="${group}> " \
             --preview="$preview_cmd" \
@@ -1458,6 +2402,11 @@ show_group_repos() {
         case "$key" in
         ctrl-r)
             rescan
+            ;;
+        alt-m)
+            if [ "$kind" = "repo" ]; then
+                resolve_repo_menu "$selected_path"
+            fi
             ;;
         alt-a)
             run_sync_group "$group"
@@ -1493,7 +2442,11 @@ handle_group_selection() {
     local selected_status="$5"
 
     if [ "$kind" = "repo" ]; then
-        open_repo "$selected_path"
+        if [[ "$selected_status" == "conflict" ]]; then
+            resolve_repo_menu "$selected_path"
+        else
+            open_repo "$selected_path"
+        fi
     fi
 
     case "$item_id" in
