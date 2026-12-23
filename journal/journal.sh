@@ -12,7 +12,7 @@
 # Purpose: Consolidated journal management with daily planning, TODO review, and window control
 # Dependencies: nvim, jq, hyprctl (optional), ghostty/kitty/alacritty (optional)
 # Author: groot
-# Modified: 2026-07-08
+# Modified: 2026-12-23
 
 set -euo pipefail
 
@@ -619,6 +619,7 @@ ensure_today() {
     if [[ ! -f "${JOURNAL_FILE}" ]]; then
         create_today_template
         log_success "Created today's journal entry"
+        cleanup_non_journalled || journal_log "cleanup_non_journalled failed"
         journal_log "updating watchlist streaming info..."
         timeout 60 "${WATCHLIST_SCRIPT}" \
             --watchlist "${WATCHLIST_FILE}" \
@@ -1276,9 +1277,8 @@ cmd_weekly() {
             
             if [[ -f "$check_file" ]]; then
                 local word_count
-                word_count=$(wc -w < "$check_file" 2>/dev/null || echo 0)
-                # Only count if more than template (roughly 50 words)
-                if [[ "$word_count" -gt 50 ]]; then
+                word_count=$(count_manual_journal_words "$check_file")
+                if (( word_count >= JOURNAL_WORD_THRESHOLD )); then
                     days_with_entries=$((days_with_entries + 1))
                     total_words=$((total_words + word_count))
                     local day_name
@@ -1416,60 +1416,84 @@ cmd_weekly() {
 
 # ===== Cleanup Command =====
 
+count_manual_journal_words() {
+    local file="${1:-}"
+    if [[ -z "$file" || ! -f "$file" ]]; then
+        echo 0
+        return 0
+    fi
+
+    awk '
+        BEGIN { section = ""; words = 0 }
+        /^## / {
+            section = substr($0, 4)
+            sub(/[[:space:]]+$/, "", section)
+            next
+        }
+        /^#/ || /^\[#\]\(#\.md\)/ { next }
+        /^[[:space:]]*$/ || /^[[:space:]]*---+[[:space:]]*$/ { next }
+        section == "TODO Focus" { next }
+        section ~ /^Watchlist Availability/ { next }
+        section == "Tasks Carried Over from Yesterday" {
+            if ($0 ~ /^[[:space:]]*[-*][[:space:]]*\[[[:space:]]\]/) next
+        }
+        section == "Git Commits Today" {
+            if ($0 ~ /^[[:space:]]*\*Auto-generated:/ || $0 ~ /^[[:space:]]*-[[:space:]]*No commits recorded yet\.$/) next
+        }
+        {
+            line = $0
+            sub(/^[[:space:]]*[-*][[:space:]]*(\[[[:space:]xX✓○◐●]\][[:space:]]*)?/, "", line)
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "") next
+            words += split(line, _tmp, /[[:space:]]+/)
+        }
+        END { print words + 0 }
+    ' "$file" 2>/dev/null || echo 0
+}
+
 cmd_cleanup() {
     local dry_run=0
     if [[ "${1:-}" == "--dry-run" ]] || [[ "${1:-}" == "-n" ]]; then
         dry_run=1
         log_info "Dry run mode - no files will be deleted"
     fi
-    
+
     log_info "Scanning for empty/unmodified diary entries..."
     echo ""
-    
+
     local empty_files=()
     local template_only_files=()
-    
-    # Get template line count (approximate - templates are ~20-30 lines)
-    local template_threshold=35
-    local word_threshold=50
-    
+
     while IFS= read -r file; do
         local filename
         filename=$(basename "$file" .md)
-        
-        # Skip today's file
-        if [[ "$filename" == "$TODAY" ]]; then
+
+        # Skip today's and any future-dated files
+        if [[ ! "$filename" < "$TODAY" ]]; then
             continue
         fi
-        
-        local line_count word_count
+
+        local line_count content_words
         line_count=$(wc -l < "$file" 2>/dev/null || echo 0)
-        word_count=$(wc -w < "$file" 2>/dev/null || echo 0)
-        
-        # Check if file is essentially empty or just template
-        if [[ $line_count -le 5 ]]; then
+        content_words=$(count_manual_journal_words "$file")
+
+        if (( line_count <= 5 && content_words < JOURNAL_WORD_THRESHOLD )); then
             empty_files+=("$file")
-        elif [[ $word_count -le $word_threshold && $line_count -le $template_threshold ]]; then
-            # Check if content is mostly just template headers
-            local content_lines
-            content_lines=$(grep -cv '^#\|^$\|^\s*-\s*$\|^\[\[' "$file" 2>/dev/null || echo 0)
-            content_lines="${content_lines//[[:space:]]/}"
-            if [[ -z "$content_lines" ]]; then content_lines=0; fi
-            if [[ $content_lines -le 3 ]]; then
-                template_only_files+=("$file")
-            fi
+        elif (( content_words < JOURNAL_WORD_THRESHOLD )); then
+            template_only_files+=("$file")
         fi
     done < <(find "${DIARY_DIR}" -maxdepth 1 -name "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md" -type f | sort)
-    
+
     # Report findings
     if [[ ${#empty_files[@]} -eq 0 && ${#template_only_files[@]} -eq 0 ]]; then
         log_success "No empty entries found - all diary entries have content!"
         return 0
     fi
-    
+
     echo -e "${BOLD}Found entries to clean up:${RESET}"
     echo ""
-    
+
     if [[ ${#empty_files[@]} -gt 0 ]]; then
         echo -e "${RED}Empty files (${#empty_files[@]}):${RESET}"
         for f in "${empty_files[@]}"; do
@@ -1477,45 +1501,45 @@ cmd_cleanup() {
         done
         echo ""
     fi
-    
+
     if [[ ${#template_only_files[@]} -gt 0 ]]; then
         echo -e "${YELLOW}Template-only files (${#template_only_files[@]}):${RESET}"
         for f in "${template_only_files[@]}"; do
             local wc
-            wc=$(wc -w < "$f" 2>/dev/null || echo 0)
-            echo "  - $(basename "$f" .md) ($wc words)"
+            wc=$(count_manual_journal_words "$f")
+            echo "  - $(basename "$f" .md) ($wc content words)"
         done
         echo ""
     fi
-    
+
     if [[ $dry_run -eq 1 ]]; then
         echo -e "${CYAN}Dry run complete. Run without --dry-run to delete these files.${RESET}"
         return 0
     fi
-    
+
     # Confirm deletion
     local total=$((${#empty_files[@]} + ${#template_only_files[@]}))
     echo -e "${YELLOW}This will delete $total file(s).${RESET}"
-    read -p "Continue? (y/N): " confirm
-    
+    read -r -p "Continue? (y/N): " confirm
+
     if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" ]]; then
         log_info "Cleanup cancelled."
         return 0
     fi
-    
+
     # Delete files
     local deleted=0
     for f in "${empty_files[@]}" "${template_only_files[@]}"; do
-        if rm "$f" 2>/dev/null; then
+        if rm -f "$f" 2>/dev/null; then
             deleted=$((deleted + 1))
             echo "  Deleted: $(basename "$f")"
         else
             log_error "Failed to delete: $f"
         fi
     done
-    
+
     log_success "Cleaned up $deleted file(s)"
-    
+
     # Regenerate index
     echo ""
     log_info "Regenerating diary index..."
@@ -1525,16 +1549,11 @@ cmd_cleanup() {
 # ===== Task Management Functions =====
 
 check_journalled() {
-    local file="${1:-.}"
-    
-    # Count actual content words (exclude headers, task lines, metadata)
+    local file="${1:-}"
     local content_words
-    content_words=$(grep -v "^#\|^-\|^$\|^!!\|^---\|^!\[\|^\[" "$file" 2>/dev/null | wc -w || echo 0)
-    
-    # Trim whitespace
-    content_words=$(echo "$content_words" | xargs)
-    
-    if [[ $content_words -ge $JOURNAL_WORD_THRESHOLD ]]; then
+    content_words=$(count_manual_journal_words "$file")
+
+    if (( content_words >= JOURNAL_WORD_THRESHOLD )); then
         return 0  # Journalled!
     else
         return 1  # Not journalled yet
@@ -1543,42 +1562,33 @@ check_journalled() {
 
 cleanup_non_journalled() {
     log_info "Scanning for non-journalled entries..."
-    
-    mkdir -p "${REMOVED_DIR}"
+
     local cleaned=0
-    local temp_file="/tmp/cleanup_list_$$.txt"
-    
-    # Generate list of files to remove
-    find "${DIARY_DIR}" -maxdepth 1 -name "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md" -type f | sort > "$temp_file"
-    
+
     while IFS= read -r file; do
-        local filename
+        local filename stem
         filename=$(basename "$file")
-        
-        # Skip today's file
-        if [[ "$filename" == "${TODAY}.md" ]]; then
+        stem="${filename%.md}"
+
+        # Skip today's and any future-dated files
+        if [[ ! "$stem" < "$TODAY" ]]; then
             continue
         fi
-        
-        # Check if file meets journalled threshold
+
         local content_words
-        content_words=$(grep -v "^#\|^-\|^$\|^!!\|^---\|^!\[\|^\[" "$file" 2>/dev/null | wc -w)
-        content_words=${content_words:-0}
-        content_words=$((content_words))  # Force numeric conversion
-        
+        content_words=$(count_manual_journal_words "$file")
+
         if (( content_words < JOURNAL_WORD_THRESHOLD )); then
-            # Archive to .removed directory
-            if mv "$file" "${REMOVED_DIR}/${filename}.bak" 2>/dev/null; then
+            if rm -f "$file" 2>/dev/null; then
                 cleaned=$((cleaned + 1))
-                journal_log "cleanup: removed non-journalled entry ${filename}"
+                journal_log "cleanup: deleted non-journalled entry ${filename}"
             fi
         fi
-    done < "$temp_file"
-    
-    rm -f "$temp_file"
-    
-    if [[ $cleaned -gt 0 ]]; then
+    done < <(find "${DIARY_DIR}" -maxdepth 1 -name "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md" -type f | sort)
+
+    if (( cleaned > 0 )); then
         log_success "Cleaned up $cleaned non-journalled entries"
+        cmd_index
     fi
 }
 
