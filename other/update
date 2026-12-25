@@ -12,7 +12,7 @@
 # Purpose: Comprehensive system updater with Braille spinner and Groot Logo
 # Dependencies: pacman, yay, flatpak, sudo (optional)
 # Author: groot
-# Modified: 2026-12-12
+# Modified: 2026-12-25
 
 set -euo pipefail
 
@@ -267,6 +267,119 @@ repair_pacman_sync_databases() {
     run_with_spinner "Forcing pacman database resync..." sudo pacman -Syy
 }
 
+# Import a single missing AUR PGP key via local PKGBUILD bundles, fallback
+# keyservers, and kernel.org's official pgpkeys repository.
+import_aur_pgp_key() {
+    local fpr="$1"
+    local build_dir="${YAY_BUILD_DIR:-$HOME/.cache/yay}"
+    local key_file ks tmp_key
+
+    if gpg --list-keys "$fpr" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # 1. Prefer keys bundled directly in the AUR repo (RFC 0003: keys/pgp/<FPR>.asc)
+    key_file=$(find "$build_dir" -maxdepth 4 -type f -path "*/keys/pgp/${fpr}.asc" 2>/dev/null | head -n 1 || true)
+    if [[ -n "$key_file" && -f "$key_file" ]]; then
+        if gpg --import "$key_file" >>"$LOG_FILE" 2>&1 && gpg --list-keys "$fpr" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    # Reset a potentially wedged dirmngr host table before cascading keyservers
+    gpgconf --kill dirmngr >>"$LOG_FILE" 2>&1 || true
+
+    # 2. Cascade across public keyservers (GnuPG dirmngr.conf does not fall back)
+    local keyservers=(
+        "hkps://keyserver.ubuntu.com"
+        "hkps://keys.openpgp.org"
+        "hkps://pgp.surf.nl"
+        "hkps://pgp.mit.edu"
+    )
+    for ks in "${keyservers[@]}"; do
+        if gpg --keyserver "$ks" --keyserver-options timeout=10 --recv-keys "$fpr" >>"$LOG_FILE" 2>&1 \
+            && gpg --list-keys "$fpr" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+
+    # 3. Fallback to official kernel.org PGP keys repo (e.g. Linus Torvalds / kernel maintainers)
+    if command -v curl >/dev/null 2>&1 && [[ ${#fpr} -ge 16 ]]; then
+        local short_id="${fpr: -16}"
+        tmp_key=$(mktemp)
+        if curl -fsSL --max-time 15 \
+            "https://git.kernel.org/pub/scm/docs/kernel/pgpkeys.git/plain/keys/${short_id}.asc" \
+            -o "$tmp_key" 2>>"$LOG_FILE"; then
+            gpg --import "$tmp_key" >>"$LOG_FILE" 2>&1 || true
+        fi
+        rm -f "$tmp_key"
+        if gpg --list-keys "$fpr" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# Recover from yay/makepkg AUR PGP key import errors by importing missing keys
+# from local bundles and fallback sources.
+repair_aur_pgp_keys() {
+    local yay_log="$1"
+    local keys failed_keys=() fpr
+
+    warn "Detected an AUR PGP key import failure. Attempting fallback key import..."
+
+    keys=$(
+        {
+            grep -Eo ' -> [0-9A-Fa-f]{16,40}, required by:' "$yay_log" | awk '{print $2}' | tr -d ',' || true
+            grep -Eo 'unknown public key [0-9A-Fa-f]{16,40}' "$yay_log" | awk '{print $4}' || true
+        } | tr '[:lower:]' '[:upper:]' | sort -u
+    )
+
+    if [[ -z "$keys" ]]; then
+        warn "Could not extract missing PGP key fingerprints from yay output."
+        return 1
+    fi
+
+    while IFS= read -r fpr; do
+        [[ -z "$fpr" ]] && continue
+        if ! run_with_spinner "Importing PGP key ${fpr}..." import_aur_pgp_key "$fpr"; then
+            failed_keys+=("$fpr")
+        fi
+    done <<< "$keys"
+
+    if (( ${#failed_keys[@]} > 0 )); then
+        warn "Could not import PGP key(s): ${failed_keys[*]}"
+        return 1
+    fi
+
+    return 0
+}
+
+# Recover from corrupted cached packages or stale archlinux-keyring signatures
+# without weakening pacman's SigLevel policy.
+repair_pacman_package_signatures() {
+    local yay_log="$1"
+    local corrupted_files pkg_file
+
+    warn "Detected a pacman package PGP signature error. Cleaning corrupted packages and refreshing keyring..."
+
+    corrupted_files=$(grep -Eo '/var/cache/pacman/pkg/[^[:space:]]+\.pkg\.tar\.[^[:space:]]+' "$yay_log" | sort -u || true)
+    if [[ -n "$corrupted_files" ]]; then
+        while IFS= read -r pkg_file; do
+            [[ -z "$pkg_file" ]] && continue
+            run_with_spinner "Removing corrupted package $(basename "$pkg_file")..." \
+                sudo rm -f "$pkg_file" "${pkg_file}.sig" || true
+        done <<< "$corrupted_files"
+    fi
+
+    run_with_spinner "Cleaning partial package downloads..." \
+        sudo rm -rf /var/cache/pacman/pkg/download-* || true
+
+    run_with_spinner "Refreshing archlinux-keyring..." \
+        sudo pacman -Sy --needed --noconfirm archlinux-keyring
+}
+
 # ------------------------------------------------------------------
 # Main Logic
 # ------------------------------------------------------------------
@@ -316,6 +429,38 @@ main() {
                 else
                     fail "Could not refresh pacman repository databases."
                     SYSTEM_ERRORS="${SYSTEM_ERRORS}pacman database signature repair failed\n"
+                    ERRORS_OCCURRED=1
+                fi
+            elif grep -Eqi 'invalid or corrupted package \(PGP signature\)|signature from .* is (invalid|unknown trust|marginal trust)|failed to commit transaction \(invalid or corrupted package\)' "$YAY_LOG"; then
+                fail "Package PGP signature check failed."
+                if repair_pacman_package_signatures "$YAY_LOG"; then
+                    info "Retrying system update after package/keyring PGP repair..."
+                    if yay -Syu --noconfirm 2>&1 | tee -a "$LOG_FILE"; then
+                        ok
+                    else
+                        fail "System update failed after package/keyring PGP repair."
+                        SYSTEM_ERRORS="${SYSTEM_ERRORS}yay -Syu failed after package PGP signature repair\n"
+                        ERRORS_OCCURRED=1
+                    fi
+                else
+                    fail "Could not repair pacman package PGP signatures."
+                    SYSTEM_ERRORS="${SYSTEM_ERRORS}pacman package PGP signature repair failed\n"
+                    ERRORS_OCCURRED=1
+                fi
+            elif grep -Eqi 'problem importing keys|keyserver receive failed|no valid OpenPGP data found|unknown public key [0-9A-Fa-f]{16,40}' "$YAY_LOG"; then
+                fail "AUR PGP key import failed."
+                if repair_aur_pgp_keys "$YAY_LOG"; then
+                    info "Retrying system update after importing missing PGP keys..."
+                    if yay -Syu --noconfirm 2>&1 | tee -a "$LOG_FILE"; then
+                        ok
+                    else
+                        fail "System update failed after importing PGP keys."
+                        SYSTEM_ERRORS="${SYSTEM_ERRORS}yay -Syu failed after AUR PGP key import\n"
+                        ERRORS_OCCURRED=1
+                    fi
+                else
+                    fail "Could not import required AUR PGP keys."
+                    SYSTEM_ERRORS="${SYSTEM_ERRORS}AUR PGP key import failed\n"
                     ERRORS_OCCURRED=1
                 fi
             elif grep -q "exists in filesystem" "$YAY_LOG"; then
