@@ -123,8 +123,8 @@ Scripts are deployed to `~/.local/bin/` via GNU Stow:
 | `tzdata-waybar-fix.sh` | Temporary `tzdata` rollback with auto-expiring hold for Waybar clock regression |
 | `update-mirrors.sh` | Arch mirror list updater |
 | `update-timezone.sh` | Prompt to update the system timezone from the current public IP location |
-| `wallctl` | Wallpaper fetch, triage, and status manager |
-| `wallpaper.sh` | Wallpaper rotation daemon using `wallctl` |
+| `wallctl` | Wallpaper fetch, triage, live playback, systemd automation, and status manager |
+| `wallpaper.sh` | Compatibility wrapper delegating wallpaper rotation to `wallctl rotate daemon` |
 | `watch-colors.sh` | Watch colorscheme file and auto-sync on changes |
 | `wlogout-custom` | Custom `wlogout` launcher |
 

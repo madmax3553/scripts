@@ -9,10 +9,10 @@
 #░ ░   ░   ░░   ░ ░ ░ ░ ▒  ░ ░ ░ ▒    ░
 #      ░    ░         ░ ░      ░ ░
 # Script: wallctl
-# Purpose: Wallpaper fetch, triage, and status manager
-# Dependencies: bash, curl, jq, identify, chafa, sha256sum, mpv, mpvpaper
+# Purpose: Wallpaper fetch, triage, live playback, automation, and status manager
+# Dependencies: bash, curl, jq, identify, chafa, sha256sum, mpv, mpvpaper, awww, yt-dlp, ffmpeg
 # Author: groot
-# Modified: 2026-02-08
+# Modified: 2026-12-25
 
 set -euo pipefail
 
@@ -46,12 +46,18 @@ LOCK_FILE="$STATE_DIR/screensaver.lock"
 ROTATION_LOCK_FILE="$STATE_DIR/rotation.lock"
 SCREENSAVER_LIST_FILE="$STATE_DIR/screensaver.list"
 SEEN_HASH_LOG="$STATE_DIR/seen_hashes.tsv"
+FAVORITES_FILE="$STATE_DIR/favorites.txt"
+HISTORY_FILE="$STATE_DIR/history.txt"
+CURRENT_LIVE_FILE="$STATE_DIR/current_live"
+HISTORY_MAX=50
 
 STEP=0
 TOTAL_STEPS=1
 IN_MENU=0
 CLEAR_ON_EXIT=1
 NO_PAUSE=0
+QUIET=0
+NOTIFY_ENABLED=0
 
 # Undo stack for triage (parallel arrays)
 UNDO_ACTIONS=()
@@ -73,18 +79,28 @@ MAX_CURRENT_WARN=100
 FETCH_LIMIT=30
 FETCH_TIMEOUT=20
 LIVE_RATIO=50
+LIVE_MONITORS="*"
+LIVE_ON_BATTERY=0
+LIVE_MIN_DURATION=5
+LIVE_MAX_DURATION=90
+LIVE_MAX_SIZE_MB=80
+PEXELS_API_KEY=""
+WALLCTL_NOTIFY=0
+AUTO_FETCH_SCHEDULE="weekly"
+AUTO_MAINT_SCHEDULE="weekly"
 HASH_RETENTION_DAYS=60
 ARCHIVE_AGE_DAYS=60
 ARCHIVE_BATCH=10
 SCREENSAVER_INTERVAL=30
 SCREENSAVER_MODE="overlay"
+ROTATION_INTERVAL=1800
 ROTATION_POOL="current"
 SCREENSAVER_POOL="current+old"
 REVIEW_POOL="new"
 WALLCTL_VIEWER=""
 USER_AGENT="wallctl/1.0 (groot@localhost)"
 KEYWORDS=(retro cyberpunk anime synthwave vaporwave lofi neon city-night)
-REDDIT_SUBS=(wallpapers Animewallpaper cyberpunk vaporwave ImaginaryLandscapes)
+REDDIT_SUBS=(LivingBackgrounds Cinemagraphs AnimatedWallpaper wallpapers Animewallpaper)
 GITHUB_SOURCES=(adi1090x/wallpapers:. D3Ext/aesthetic-wallpapers:. sindresorhus/wallpapers:.)
 WALLHAVEN_SORT="toplist"
 WALLHAVEN_PURITY="100"
@@ -538,6 +554,15 @@ MAX_CURRENT_WARN=$MAX_CURRENT_WARN
 FETCH_LIMIT=$FETCH_LIMIT
 FETCH_TIMEOUT=$FETCH_TIMEOUT
 LIVE_RATIO=$LIVE_RATIO
+LIVE_MONITORS="$LIVE_MONITORS"
+LIVE_ON_BATTERY=$LIVE_ON_BATTERY
+LIVE_MIN_DURATION=$LIVE_MIN_DURATION
+LIVE_MAX_DURATION=$LIVE_MAX_DURATION
+LIVE_MAX_SIZE_MB=$LIVE_MAX_SIZE_MB
+PEXELS_API_KEY="$PEXELS_API_KEY"
+WALLCTL_NOTIFY=$WALLCTL_NOTIFY
+AUTO_FETCH_SCHEDULE="$AUTO_FETCH_SCHEDULE"
+AUTO_MAINT_SCHEDULE="$AUTO_MAINT_SCHEDULE"
 HASH_RETENTION_DAYS=$HASH_RETENTION_DAYS
 ARCHIVE_AGE_DAYS=$ARCHIVE_AGE_DAYS
 ARCHIVE_BATCH=$ARCHIVE_BATCH
@@ -622,7 +647,7 @@ open_image_viewer() {
 ensure_layout() {
     mkdir -p "$CONFIG_DIR" "$STATE_DIR" "$CACHE_DIR" "$TRASH_DIR" "$THUMB_CACHE_DIR" \
              "$WALLPAPER_DIR_CURRENT" "$WALLPAPER_DIR_NEW" "$WALLPAPER_DIR_OLD"
-    touch "$SEEN_HASH_LOG"
+    touch "$SEEN_HASH_LOG" "$FAVORITES_FILE" "$HISTORY_FILE"
 }
 
 create_default_config() {
@@ -640,18 +665,28 @@ MAX_CURRENT_WARN=100
 FETCH_LIMIT=30
 FETCH_TIMEOUT=20
 LIVE_RATIO=50
+LIVE_MONITORS="*"
+LIVE_ON_BATTERY=0
+LIVE_MIN_DURATION=5
+LIVE_MAX_DURATION=90
+LIVE_MAX_SIZE_MB=80
+PEXELS_API_KEY=""
+WALLCTL_NOTIFY=0
+AUTO_FETCH_SCHEDULE="weekly"
+AUTO_MAINT_SCHEDULE="weekly"
 HASH_RETENTION_DAYS=60
 ARCHIVE_AGE_DAYS=60
 ARCHIVE_BATCH=10
 SCREENSAVER_INTERVAL=30
 SCREENSAVER_MODE="overlay"
+ROTATION_INTERVAL=1800
 ROTATION_POOL="current"
 SCREENSAVER_POOL="current+old"
 REVIEW_POOL="new"
 WALLCTL_VIEWER=""
 USER_AGENT="wallctl/1.0 (groot@localhost)"
 KEYWORDS=(retro cyberpunk anime synthwave vaporwave lofi neon city-night)
-REDDIT_SUBS=(wallpapers Animewallpaper cyberpunk vaporwave ImaginaryLandscapes)
+REDDIT_SUBS=(LivingBackgrounds Cinemagraphs AnimatedWallpaper wallpapers Animewallpaper)
 GITHUB_SOURCES=(adi1090x/wallpapers:. D3Ext/aesthetic-wallpapers:. sindresorhus/wallpapers:.)
 WALLHAVEN_SORT="toplist"
 WALLHAVEN_PURITY="100"
@@ -670,6 +705,15 @@ load_config() {
     : "${REVIEW_POOL:=new}"
     : "${WALLCTL_VIEWER:=}"
     : "${LIVE_RATIO:=50}"
+    : "${LIVE_MONITORS:=*}"
+    : "${LIVE_ON_BATTERY:=0}"
+    : "${LIVE_MIN_DURATION:=5}"
+    : "${LIVE_MAX_DURATION:=90}"
+    : "${LIVE_MAX_SIZE_MB:=80}"
+    : "${PEXELS_API_KEY:=}"
+    : "${WALLCTL_NOTIFY:=0}"
+    : "${AUTO_FETCH_SCHEDULE:=weekly}"
+    : "${AUTO_MAINT_SCHEDULE:=weekly}"
     : "${HASH_RETENTION_DAYS:=60}"
     : "${ARCHIVE_AGE_DAYS:=60}"
     : "${ARCHIVE_BATCH:=10}"
@@ -681,6 +725,107 @@ load_config() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Notifications, favorites, history ring, battery helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+notify_user() {
+    local title="$1"
+    local body="$2"
+    if (( NOTIFY_ENABLED == 0 && WALLCTL_NOTIFY == 0 )); then
+        return 0
+    fi
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a wallctl "$title" "$body" 2>/dev/null || true
+    fi
+}
+
+can_play_live() {
+    if (( LIVE_ON_BATTERY == 1 )); then
+        return 0
+    fi
+    if command -v on-ac >/dev/null 2>&1; then
+        on-ac >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+is_favorite() {
+    local file="$1"
+    [[ -f "$FAVORITES_FILE" ]] || return 1
+    grep -Fqx "$file" "$FAVORITES_FILE" 2>/dev/null
+}
+
+fav_add() {
+    local file="$1"
+    mkdir -p "$STATE_DIR"
+    touch "$FAVORITES_FILE"
+    if ! is_favorite "$file"; then
+        printf '%s\n' "$file" >> "$FAVORITES_FILE"
+    fi
+}
+
+fav_remove() {
+    local file="$1"
+    [[ -f "$FAVORITES_FILE" ]] || return 0
+    local tmp
+    tmp=$(mktemp)
+    grep -Fvx "$file" "$FAVORITES_FILE" > "$tmp" 2>/dev/null || true
+    mv "$tmp" "$FAVORITES_FILE"
+}
+
+history_push() {
+    local file="$1"
+    mkdir -p "$STATE_DIR"
+    touch "$HISTORY_FILE"
+    local last=""
+    last=$(tail -n1 "$HISTORY_FILE" 2>/dev/null || true)
+    [[ "$last" == "$file" ]] && return 0
+    printf '%s\n' "$file" >> "$HISTORY_FILE"
+    local count
+    count=$(wc -l < "$HISTORY_FILE" 2>/dev/null || echo 0)
+    if (( count > HISTORY_MAX )); then
+        local tmp
+        tmp=$(mktemp)
+        tail -n "$HISTORY_MAX" "$HISTORY_FILE" > "$tmp"
+        mv "$tmp" "$HISTORY_FILE"
+    fi
+}
+
+history_pop_prev() {
+    [[ -f "$HISTORY_FILE" ]] || return 1
+    local -a lines=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && lines+=("$line")
+    done < "$HISTORY_FILE"
+    local n=${#lines[@]}
+    if (( n < 2 )); then
+        return 1
+    fi
+    # Walk backwards from n-2 to find an existing file
+    local idx=$(( n - 2 ))
+    local found=""
+    while (( idx >= 0 )); do
+        if [[ -f "${lines[$idx]}" ]]; then
+            found="${lines[$idx]}"
+            break
+        fi
+        idx=$(( idx - 1 ))
+    done
+    [[ -n "$found" ]] || return 1
+    # Truncate history up to idx (inclusive)
+    local tmp i
+    tmp=$(mktemp)
+    for (( i = 0; i <= idx; i++ )); do
+        printf '%s\n' "${lines[$i]}" >> "$tmp"
+    done
+    mv "$tmp" "$HISTORY_FILE"
+    printf '%s\n' "$found"
+    return 0
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Media helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -688,6 +833,11 @@ count_media() {
     local dir="$1"
     find "$dir" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \
          -o -iname '*.webp' -o -iname '*.gif' -o -iname '*.mp4' -o -iname '*.webm' \) 2>/dev/null | wc -l
+}
+
+count_live_media() {
+    local dir="$1"
+    find "$dir" -maxdepth 1 -type f \( -iname '*.gif' -o -iname '*.mp4' -o -iname '*.webm' \) 2>/dev/null | wc -l
 }
 
 valid_ext() {
@@ -844,29 +994,91 @@ is_selectable_wallpaper() {
     return 0
 }
 
+_pick_valid_from_array() {
+    local current_wp="$1"
+    shift
+    local -a pool_arr=("$@")
+    local attempts=0 max_attempts=12 idx candidate
+
+    while (( ${#pool_arr[@]} > 0 && attempts < max_attempts )); do
+        idx=$(( RANDOM % ${#pool_arr[@]} ))
+        candidate="${pool_arr[$idx]}"
+        # Remove chosen index so we don't retry the same file
+        unset 'pool_arr[idx]'
+        pool_arr=("${pool_arr[@]}")
+
+        # Avoid repeating the currently active wallpaper when alternatives exist
+        if [[ -n "$current_wp" && "$candidate" == "$current_wp" && ${#pool_arr[@]} -gt 0 ]]; then
+            continue
+        fi
+
+        attempts=$((attempts + 1))
+        if is_selectable_wallpaper "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 pick_random_wallpaper() {
     local pool="$1"
+    local mode="${2:-auto}" # auto | live | static
     local dir file
-    local candidates=()
+    local -a live_files=()
+    local -a static_files=()
 
-    spinner_active
     while IFS= read -r dir; do
         [[ -d "$dir" ]] || continue
         while IFS= read -r -d '' file; do
-            spinner_active
-            if is_selectable_wallpaper "$file"; then
-                candidates+=("$file")
+            if is_live_file "$file"; then
+                live_files+=("$file")
+            else
+                static_files+=("$file")
             fi
         done < <(find "$dir" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' \
                       -o -iname '*.png' -o -iname '*.webp' -o -iname '*.gif' \
                       -o -iname '*.mp4' -o -iname '*.webm' \) -print0)
     done < <(list_pool_dirs "$pool")
-    spinner_idle
 
-    if (( ${#candidates[@]} == 0 )); then
-        return 1
-    fi
-    printf '%s\n' "${candidates[$RANDOM % ${#candidates[@]}]}"
+    local current_wp=""
+    current_wp=$(get_current_wallpaper 2>/dev/null || true)
+
+    case "$mode" in
+        live)
+            (( ${#live_files[@]} > 0 )) || return 1
+            _pick_valid_from_array "$current_wp" "${live_files[@]}"
+            return $?
+            ;;
+        static)
+            (( ${#static_files[@]} > 0 )) || return 1
+            _pick_valid_from_array "$current_wp" "${static_files[@]}"
+            return $?
+            ;;
+        auto|*)
+            local want_live=0
+            if (( ${#live_files[@]} > 0 )) && can_play_live; then
+                if (( ${#static_files[@]} == 0 )); then
+                    want_live=1
+                elif (( LIVE_RATIO > 0 && (RANDOM % 100) < LIVE_RATIO )); then
+                    want_live=1
+                fi
+            fi
+
+            if (( want_live == 1 )); then
+                _pick_valid_from_array "$current_wp" "${live_files[@]}" && return 0
+                (( ${#static_files[@]} > 0 )) && _pick_valid_from_array "$current_wp" "${static_files[@]}" && return 0
+            else
+                if (( ${#static_files[@]} > 0 )); then
+                    _pick_valid_from_array "$current_wp" "${static_files[@]}" && return 0
+                fi
+                if (( ${#live_files[@]} > 0 )) && can_play_live; then
+                    _pick_valid_from_array "$current_wp" "${live_files[@]}" && return 0
+                fi
+            fi
+            return 1
+            ;;
+    esac
 }
 
 warn_if_over_limit() {
@@ -991,10 +1203,23 @@ build_hash_cache() {
 # Download engine
 # ─────────────────────────────────────────────────────────────────────────────
 
+source_seen_recent() {
+    local src="$1"
+    [[ -f "$SEEN_HASH_LOG" ]] || return 1
+    awk -F '\t' -v s="$src" '$3 == s { found=1; exit } END { exit(found ? 0 : 1) }' "$SEEN_HASH_LOG"
+}
+
 download_image() {
     local url="$1"
+    local custom_name="${2:-}"
+    local dest_dir="${3:-$WALLPAPER_DIR_NEW}"
     local base name out w h hash
-    base=$(basename "${url%%\?*}")
+
+    if [[ -n "$custom_name" ]]; then
+        base="$custom_name"
+    else
+        base=$(basename "${url%%\?*}")
+    fi
     if [[ "$base" == *.gifv ]]; then
         url="${url%.gifv}.mp4"
         base="${base%.gifv}.mp4"
@@ -1002,7 +1227,7 @@ download_image() {
     [[ -z "$base" ]] && return 1 || true
     name=$(printf '%s' "$base" | tr -cd '[:alnum:]._-')
     valid_ext "${name,,}" || return 1
-    out="$WALLPAPER_DIR_NEW/$name"
+    out="$dest_dir/$name"
 
     if [[ -f "$out" ]]; then
         return 1
@@ -1024,18 +1249,118 @@ download_image() {
 
     hash=$(sha256sum "$out" | awk '{print $1}')
     if grep -q "^$hash " "$STATE_DIR/hashes.txt" 2>/dev/null; then
-        print_warn "duplicate skipped: $name"
+        (( QUIET == 0 )) && print_warn "duplicate skipped: $name"
         rm -f "$out"
         return 1
     fi
     if hash_seen_recent "$hash"; then
-        print_warn "seen recently skipped: $name"
+        (( QUIET == 0 )) && print_warn "seen recently skipped: $name"
         rm -f "$out"
         return 1
     fi
     printf '%s %s\n' "$hash" "$out" >> "$STATE_DIR/hashes.txt"
     record_seen_hash "$hash" "$url"
     return 0
+}
+
+download_ytdlp_video() {
+    local url="$1"
+    local prefix="$2"
+    local source_tag="$3"
+    local dest_dir="${4:-$WALLPAPER_DIR_NEW}"
+
+    command -v yt-dlp >/dev/null 2>&1 || return 1
+
+    local tmp_dir tmp_tpl downloaded ext out w h hash
+    tmp_dir=$(mktemp -d)
+    tmp_tpl="$tmp_dir/${prefix}.%(ext)s"
+
+    local fmt="bestvideo[height>=${MIN_HEIGHT}][width>=${MIN_WIDTH}][ext=mp4][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][ext=mp4][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][ext=webm][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][filesize<=${LIVE_MAX_SIZE_MB}M]"
+
+    if ! yt-dlp --no-playlist --quiet --no-warnings \
+        --socket-timeout "$FETCH_TIMEOUT" \
+        --max-filesize "${LIVE_MAX_SIZE_MB}M" \
+        -f "$fmt" \
+        -o "$tmp_tpl" \
+        "$url" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    downloaded=$(find "$tmp_dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' \) | head -n1 || true)
+    if [[ -z "$downloaded" || ! -f "$downloaded" ]]; then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    # Convert mkv to mp4 without audio if needed
+    ext="${downloaded##*.}"
+    ext="${ext,,}"
+    if [[ "$ext" == "mkv" ]] && command -v ffmpeg >/dev/null 2>&1; then
+        local remuxed="$tmp_dir/${prefix}.mp4"
+        if ffmpeg -v error -i "$downloaded" -an -c:v copy -y "$remuxed" 2>/dev/null && [[ -f "$remuxed" ]]; then
+            rm -f "$downloaded"
+            downloaded="$remuxed"
+            ext="mp4"
+        else
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    fi
+
+    valid_ext ".${ext}" || { rm -rf "$tmp_dir"; return 1; }
+
+    read -r w h <<< "$(get_video_dimensions "$downloaded")"
+    if (( w < MIN_WIDTH || h < MIN_HEIGHT )); then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    if (( LANDSCAPE_ONLY == 1 && h > w )); then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    hash=$(sha256sum "$downloaded" | awk '{print $1}')
+    if grep -q "^$hash " "$STATE_DIR/hashes.txt" 2>/dev/null; then
+        (( QUIET == 0 )) && print_warn "duplicate skipped: ${prefix}.${ext}"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    if hash_seen_recent "$hash"; then
+        (( QUIET == 0 )) && print_warn "seen recently skipped: ${prefix}.${ext}"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    local safe_name
+    safe_name=$(printf '%s' "${prefix}.${ext}" | tr -cd '[:alnum:]._-')
+    out="$dest_dir/$safe_name"
+    if [[ -f "$out" ]]; then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    mv "$downloaded" "$out"
+    rm -rf "$tmp_dir"
+    printf '%s %s\n' "$hash" "$out" >> "$STATE_DIR/hashes.txt"
+    record_seen_hash "$hash" "$source_tag"
+    return 0
+}
+
+pexels_live_urls_for_keyword() {
+    local keyword="$1"
+    [[ -n "$PEXELS_API_KEY" ]] || return 0
+    curl -sS --max-time "$FETCH_TIMEOUT" \
+        -H "Authorization: $PEXELS_API_KEY" \
+        -A "$USER_AGENT" \
+        "https://api.pexels.com/videos/search?query=${keyword}&orientation=landscape&per_page=15" 2>/dev/null \
+        | jq -r --argjson minw "$MIN_WIDTH" --argjson minh "$MIN_HEIGHT" '
+            .videos[]? |
+            .id as $id |
+            ([.video_files[] | select(.file_type == "video/mp4" and (.width // 0) >= $minw and (.height // 0) >= $minh)] | sort_by(.width) | first) as $vf |
+            select($vf != null) |
+            "\($id)\t\($vf.link)"
+        ' 2>/dev/null || true
 }
 
 github_urls_for_source() {
@@ -1046,20 +1371,102 @@ github_urls_for_source() {
     repo="${source%%:*}"
     path_ref="${source#*:}"
     path="$path_ref"
-    ref=""
+    ref="HEAD"
 
     if [[ "$path_ref" == *"@"* ]]; then
         path="${path_ref%@*}"
         ref="${path_ref##*@}"
     fi
+    [[ "$path" == "." || "$path" == "/" ]] && path=""
+    path="${path#/}"
+    path="${path%/}"
 
-    api="https://api.github.com/repos/${repo}/contents/${path}"
-    if [[ -n "$ref" ]]; then
-        api="${api}?ref=${ref}"
+    api="https://api.github.com/repos/${repo}/git/trees/${ref}?recursive=1"
+    curl -A "$USER_AGENT" --max-time "$FETCH_TIMEOUT" -sS "$api" 2>/dev/null | jq -r \
+        --arg repo "$repo" --arg ref "$ref" --arg prefix "$path" '
+        if type == "object" and (.tree | type == "array") then
+            .tree[]
+            | select(.type == "blob")
+            | .path
+            | select($prefix == "" or startswith($prefix + "/"))
+            | select(test("\\.(jpg|jpeg|png|webp|gif|mp4|webm)$"; "i"))
+            | "https://raw.githubusercontent.com/\($repo)/\($ref)/\(.)"
+        else empty end
+    ' 2>/dev/null | shuf || true
+}
+
+cmd_import() {
+    load_config
+    local url=""
+    local target_pool="new"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pool)
+                [[ $# -ge 2 ]] || die "--pool requires: new|current"
+                case "$2" in
+                    new|n) target_pool="new" ;;
+                    current|c) target_pool="current" ;;
+                    *) die "Invalid import pool: $2" ;;
+                esac
+                shift 2
+                ;;
+            --notify)
+                NOTIFY_ENABLED=1
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: $SCRIPT_NAME import <url> [--pool new|current] [--notify]
+
+Download a single static or live wallpaper URL (direct link, YouTube, Reddit, etc.).
+EOF
+                return 0
+                ;;
+            *)
+                if [[ -z "$url" ]]; then
+                    url="$1"
+                else
+                    die "Unknown import argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "$url" ]] || die "Usage: $SCRIPT_NAME import <url> [--pool new|current]"
+
+    local dest_dir
+    dest_dir=$(pool_dir "$target_pool") || die "Invalid pool: $target_pool"
+    draw_screen "import wallpaper"
+    build_hash_cache
+
+    local base
+    base=$(basename "${url%%\?*}")
+    spinner_active
+    if valid_ext "${base,,}" || [[ "${base,,}" == *.gifv ]]; then
+        if download_image "$url" "" "$dest_dir"; then
+            spinner_idle
+            print_success "imported direct media to $target_pool: $base"
+            notify_user "wallctl import" "Imported $base to $target_pool"
+            log "import completed: $url -> $target_pool"
+            return 0
+        fi
     fi
 
-    curl -A "$USER_AGENT" -sS "$api" | jq -r \
-        'if type=="array" then .[] | select(.type=="file") | .download_url // empty else empty end'
+    require_commands yt-dlp ffprobe
+    local vid_id
+    vid_id=$(yt-dlp --get-id --no-playlist "$url" 2>/dev/null | head -n1 || true)
+    [[ -z "$vid_id" ]] && vid_id="import_$(date +%s)"
+    if download_ytdlp_video "$url" "live_${vid_id}" "import:${url}" "$dest_dir"; then
+        spinner_idle
+        print_success "imported live wallpaper to $target_pool (id: $vid_id)"
+        notify_user "wallctl import" "Imported live wallpaper ($vid_id) to $target_pool"
+        log "import completed (yt-dlp): $url -> $target_pool"
+        return 0
+    fi
+    spinner_idle
+    die "failed to import (check URL, resolution >= ${MIN_WIDTH}x${MIN_HEIGHT}, landscape=${LANDSCAPE_ONLY}, or duplicate)"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1216,10 +1623,12 @@ menu_select() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 render_dashboard() {
-    local new_count current_count old_count trash_count saver_state
+    local new_count new_live current_count current_live old_count trash_count saver_state
 
     new_count=$(count_media "$WALLPAPER_DIR_NEW")
+    new_live=$(count_live_media "$WALLPAPER_DIR_NEW")
     current_count=$(count_media "$WALLPAPER_DIR_CURRENT")
+    current_live=$(count_live_media "$WALLPAPER_DIR_CURRENT")
     old_count=$(count_media "$WALLPAPER_DIR_OLD")
     trash_count=$(find "$TRASH_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l)
 
@@ -1232,12 +1641,17 @@ render_dashboard() {
     # Build left column (pool stats + runtime info)
     local left=""
     left+="$(printf "  ${BOLD}%-20s${RESET} %-6s" "inbox (new)" "$new_count")"
-    if (( new_count > 0 )); then
+    if (( new_live > 0 )); then
+        left+="$(printf "  ${MAGENTA}%d live${RESET}" "$new_live")"
+    elif (( new_count > 0 )); then
         left+="$(printf "  ${DIM}unreviewed${RESET}")"
     fi
     left+=$'\n'
 
     left+="$(printf "  ${BOLD}%-20s${RESET} %-6s" "active (current)" "$current_count")"
+    if (( current_live > 0 )); then
+        left+="$(printf "  ${MAGENTA}%d live${RESET}" "$current_live")"
+    fi
     if (( current_count > MAX_CURRENT_WARN )); then
         left+="$(printf "  ${YELLOW}over limit${RESET}")"
     fi
@@ -1259,44 +1673,53 @@ render_dashboard() {
     if rotation_is_running; then rot_state="on"; else rot_state="off"; fi
     left+="$(printf "  ${BOLD}%-20s${RESET} %-6s  pool: %s, %ss" \
            "rotation" "$rot_state" "$ROTATION_POOL" "$ROTATION_INTERVAL")"
+    left+=$'\n'
+    local auto_state="off"
+    if auto_is_enabled; then auto_state="on"; fi
+    left+="$(printf "  ${BOLD}%-20s${RESET} %-6s  fetch: %s" \
+           "automation" "$auto_state" "$AUTO_FETCH_SCHEDULE")"
 
     # Build right column (current wallpaper preview)
     local right="" current_wp=""
     if command -v chafa >/dev/null 2>&1; then
         current_wp=$(get_current_wallpaper 2>/dev/null || true)
-        if [[ -n "$current_wp" && -f "$current_wp" ]] && ! is_live_file "$current_wp"; then
-            local wp_name
-            wp_name=$(basename "$current_wp")
-            # Truncate long filenames
-            if (( ${#wp_name} > 28 )); then
-                wp_name="${wp_name:0:25}..."
-            fi
-            right="$(printf " ${DIM}now playing${RESET}")"
-            right+=$'\n'
-            spinner_active
-            right+="$(chafa -f "$(detect_chafa_format)" -s 28x8 "$current_wp" 2>/dev/null || true)"
-            spinner_idle
-
-            right+=$'\n'
-            right+="$(printf " ${DIM}%s${RESET}" "$wp_name")"
-        elif [[ -n "$current_wp" ]] && is_live_file "$current_wp"; then
-            local wp_name
+        if [[ -n "$current_wp" && -f "$current_wp" ]]; then
+            local wp_name thumb=""
             wp_name=$(basename "$current_wp")
             if (( ${#wp_name} > 28 )); then
                 wp_name="${wp_name:0:25}..."
             fi
-            right="$(printf " ${DIM}now playing${RESET}")"
+            if is_live_file "$current_wp"; then
+                right="$(printf " ${DIM}now playing${RESET} ${MAGENTA}[LIVE]${RESET}")"
+                right+=$'\n'
+                spinner_active
+                thumb=$(get_thumbnail "$current_wp" 2>/dev/null || true)
+                if [[ -n "$thumb" && -f "$thumb" ]]; then
+                    right+="$(chafa -f "$(detect_chafa_format)" -s 28x8 "$thumb" 2>/dev/null || true)"
+                else
+                    right+="$(printf " ${MAGENTA}[live wallpaper]${RESET}")"
+                fi
+                spinner_idle
+            else
+                right="$(printf " ${DIM}now playing${RESET}")"
+                right+=$'\n'
+                spinner_active
+                right+="$(chafa -f "$(detect_chafa_format)" -s 28x8 "$current_wp" 2>/dev/null || true)"
+                spinner_idle
+            fi
             right+=$'\n'
-            right+="$(printf " ${MAGENTA}[live wallpaper]${RESET}")"
-            right+=$'\n'
-            right+="$(printf " ${DIM}%s${RESET}" "$wp_name")"
+            if is_favorite "$current_wp"; then
+                right+="$(printf " ${YELLOW}★${RESET} ${DIM}%s${RESET}" "$wp_name")"
+            else
+                right+="$(printf " ${DIM}%s${RESET}" "$wp_name")"
+            fi
         fi
     fi
 
     # Merge columns and output
     printf "\n"
     if [[ -n "$right" ]]; then
-        merge_columns "$left" "$right" 42 "  "
+        merge_columns "$left" "$right" 44 "  "
     else
         printf '%s\n' "$left"
     fi
@@ -1328,7 +1751,9 @@ suggest_action() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 cmd_fetch() {
+    load_config
     local limit="$FETCH_LIMIT"
+    local fetch_mode="mixed" # mixed | live | static
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --limit)
@@ -1337,20 +1762,39 @@ cmd_fetch() {
                 limit="$2"
                 shift 2
                 ;;
+            --live-only|--live)
+                fetch_mode="live"
+                shift
+                ;;
+            --static-only|--static)
+                fetch_mode="static"
+                shift
+                ;;
+            --quiet|-q)
+                QUIET=1
+                NO_PAUSE=1
+                CLEAR_ON_EXIT=0
+                shift
+                ;;
+            --notify)
+                NOTIFY_ENABLED=1
+                shift
+                ;;
             *) die "Unknown fetch flag: $1" ;;
         esac
     done
 
     require_commands curl jq identify sha256sum
-    load_config
-    draw_screen "download wallpapers"
+    if (( QUIET == 0 )); then
+        draw_screen "download wallpapers"
+    fi
     if (( ${#GITHUB_SOURCES[@]} > 0 )); then
-        TOTAL_STEPS=6
+        TOTAL_STEPS=7
     else
-        TOTAL_STEPS=5
+        TOTAL_STEPS=6
     fi
     STEP=0
-    print_step "prepare directories and duplicate hash cache"
+    (( QUIET == 0 )) && print_step "prepare directories and duplicate hash cache"
     purge_seen_hash_log
     purge_trash
     build_hash_cache
@@ -1361,114 +1805,215 @@ cmd_fetch() {
     local target_live target_static
     local wallhaven_batch reddit_batch
 
-    target_live=$(( target * LIVE_RATIO / 100 ))
-    target_static=$(( target - target_live ))
+    case "$fetch_mode" in
+        live)
+            target_live=$target
+            target_static=0
+            ;;
+        static)
+            target_live=0
+            target_static=$target
+            ;;
+        mixed)
+            target_live=$(( target * LIVE_RATIO / 100 ))
+            target_static=$(( target - target_live ))
+            if (( target > 0 && target_live == 0 && LIVE_RATIO > 0 )); then
+                target_live=1
+                target_static=$(( target - 1 ))
+            fi
+            if (( target_live > target )); then
+                target_live=$target
+                target_static=0
+            fi
+            ;;
+    esac
 
-    if (( target > 0 && target_live == 0 && LIVE_RATIO > 0 )); then
-        target_live=1
-        target_static=$(( target - 1 ))
+    # Step 2: Dedicated live wallpaper sources (Pexels + YouTube loops via yt-dlp)
+    (( QUIET == 0 )) && print_step "fetch live wallpaper loops (pexels / yt-dlp)"
+    if (( target_live > 0 )); then
+        local q
+        # 2a. Optional Pexels Video API (fast direct MP4s)
+        if [[ -n "$PEXELS_API_KEY" ]]; then
+            for q in "${KEYWORDS[@]}"; do
+                (( imported_live >= target_live || imported >= target )) && break || true
+                spinner_cancelled && break
+                spinner_active
+                local pid purl
+                while IFS=$'\t' read -r pid purl; do
+                    (( imported_live >= target_live || imported >= target )) && break || true
+                    spinner_cancelled && break
+                    [[ -z "$purl" ]] && continue
+                    processed=$((processed + 1))
+                    if download_image "$purl" "pexels_${pid}.mp4"; then
+                        imported=$((imported + 1))
+                        imported_live=$((imported_live + 1))
+                    fi
+                done < <(pexels_live_urls_for_keyword "$q")
+            done
+        fi
+
+        # 2b. YouTube short seamless live wallpaper loops via yt-dlp
+        if (( imported_live < target_live && imported < target )); then
+            if command -v yt-dlp >/dev/null 2>&1; then
+                # Shuffle keywords so each fetch explores fresh themes
+                local -a shuffled_kw=()
+                mapfile -t shuffled_kw < <(printf '%s\n' "${KEYWORDS[@]}" | shuf)
+                for q in "${shuffled_kw[@]}"; do
+                    (( imported_live >= target_live || imported >= target )) && break || true
+                    spinner_cancelled && break
+                    spinner_active
+                    local vid_id vid_dur
+                    while IFS=' ' read -r vid_id vid_dur; do
+                        (( imported_live >= target_live || imported >= target )) && break || true
+                        spinner_cancelled && break
+                        [[ -z "$vid_id" ]] && continue
+                        # Normalize float duration (e.g. 15.0 -> 15)
+                        vid_dur="${vid_dur%%.*}"
+                        [[ "$vid_dur" =~ ^[0-9]+$ ]] || continue
+                        (( vid_dur >= LIVE_MIN_DURATION && vid_dur <= LIVE_MAX_DURATION )) || continue
+                        source_seen_recent "yt:${vid_id}" && continue
+                        processed=$((processed + 1))
+                        spinner_active
+                        if download_ytdlp_video "https://www.youtube.com/watch?v=${vid_id}" "yt_${vid_id}" "yt:${vid_id}"; then
+                            imported=$((imported + 1))
+                            imported_live=$((imported_live + 1))
+                        fi
+                    done < <(yt-dlp --flat-playlist --no-warnings \
+                        --print "%(id)s %(duration)s" \
+                        "ytsearch12:${q} live wallpaper 4k loop" 2>/dev/null || true)
+                done
+            else
+                (( QUIET == 0 )) && print_warn "yt-dlp not installed; skipping YouTube live wallpaper fetch"
+            fi
+        fi
+        spinner_idle
+    else
+        (( QUIET == 0 )) && print_info "live fetch skipped (target_live=0)"
     fi
 
-    if (( target_live > target )); then
-        target_live=$target
-        target_static=0
-    fi
-
-    print_step "fetch wallhaven themed wallpapers"
+    # Step 3: Wallhaven static wallpapers
+    (( QUIET == 0 )) && print_step "fetch wallhaven themed wallpapers"
     local q urls
     wallhaven_batch=$(( limit * 3 ))
     (( wallhaven_batch < 15 )) && wallhaven_batch=15 || true
-    for q in "${KEYWORDS[@]}"; do
-        (( imported >= target )) && break || true
-        spinner_cancelled && break
-        spinner_active
-        urls=$(curl -A "$USER_AGENT" -sS \
-            "https://wallhaven.cc/api/v1/search?q=${q}&categories=111&purity=${WALLHAVEN_PURITY}&sorting=${WALLHAVEN_SORT}&atleast=${MIN_WIDTH}x${MIN_HEIGHT}" \
-            | jq -r '.data[].path' | head -n "$wallhaven_batch")
-        while IFS= read -r url; do
+    if (( target_static > 0 )); then
+        for q in "${KEYWORDS[@]}"; do
+            (( imported_static >= target_static || imported >= target )) && break || true
+            spinner_cancelled && break
+            spinner_active
+            urls=$(curl -A "$USER_AGENT" --max-time "$FETCH_TIMEOUT" -sS \
+                "https://wallhaven.cc/api/v1/search?q=${q}&categories=111&purity=${WALLHAVEN_PURITY}&sorting=${WALLHAVEN_SORT}&atleast=${MIN_WIDTH}x${MIN_HEIGHT}" \
+                2>/dev/null | jq -r '.data[]?.path // empty' 2>/dev/null | head -n "$wallhaven_batch" || true)
+            while IFS= read -r url; do
+                (( imported_static >= target_static || imported >= target )) && break || true
+                spinner_cancelled && break
+                [[ -z "$url" ]] && continue
+                local live=0
+                is_live_url "$url" && live=1
+                if (( live == 1 && imported_live >= target_live )); then
+                    continue
+                fi
+                if (( live == 0 && imported_static >= target_static )); then
+                    continue
+                fi
+                processed=$((processed + 1))
+                spinner_active
+                if download_image "$url"; then
+                    imported=$((imported + 1))
+                    if (( live == 1 )); then
+                        imported_live=$((imported_live + 1))
+                    else
+                        imported_static=$((imported_static + 1))
+                    fi
+                fi
+            done <<< "$urls"
+        done
+        spinner_idle
+    else
+        (( QUIET == 0 )) && print_info "wallhaven skipped (target_static=0)"
+    fi
+
+    # Step 4: Reddit themed wallpapers (graceful 403/429 handling + unique v.redd.it names)
+    (( QUIET == 0 )) && print_step "fetch reddit themed wallpapers"
+    if (( imported < target )); then
+        local sub reddit_tmp http_code reddit_entries
+        reddit_batch=$(( limit * 3 ))
+        (( reddit_batch < 20 )) && reddit_batch=20 || true
+        reddit_tmp=$(mktemp)
+        for sub in "${REDDIT_SUBS[@]}"; do
             (( imported >= target )) && break || true
             spinner_cancelled && break
-            [[ -z "$url" ]] && continue
-            local live=0
-            is_live_url "$url" && live=1
-            if (( live == 1 && imported_live >= target_live )); then
-                continue
-            fi
-            if (( live == 0 && imported_static >= target_static )); then
-                continue
-            fi
-            processed=$((processed + 1))
             spinner_active
-            if download_image "$url"; then
-                imported=$((imported + 1))
-                if (( live == 1 )); then
-                    imported_live=$((imported_live + 1))
-                else
-                    imported_static=$((imported_static + 1))
-                fi
+            http_code=$(curl -A "$USER_AGENT" --max-time "$FETCH_TIMEOUT" -sS \
+                -w '%{http_code}' -o "$reddit_tmp" \
+                "https://www.reddit.com/r/${sub}/top.json?t=month&limit=${reddit_batch}" 2>/dev/null || echo "000")
+            if [[ "$http_code" == "403" || "$http_code" == "429" ]]; then
+                (( QUIET == 0 )) && print_warn "reddit blocked/rate-limited (HTTP $http_code); skipping remaining subs"
+                log "fetch: reddit returned HTTP $http_code, skipping"
+                break
             fi
-        done <<< "$urls"
-    done
+            [[ "$http_code" == "200" ]] || continue
 
-    print_step "fetch reddit themed wallpapers"
-    local sub reddit_urls
-    reddit_batch=$(( limit * 3 ))
-    (( reddit_batch < 20 )) && reddit_batch=20 || true
-    for sub in "${REDDIT_SUBS[@]}"; do
-        (( imported >= target )) && break || true
-        spinner_cancelled && break
-        spinner_active
-        # Extract image/video URLs from reddit listings
-        reddit_urls=$(curl -A "$USER_AGENT" -sS \
-            "https://www.reddit.com/r/${sub}/top.json?t=month&limit=${reddit_batch}" \
-            | jq -r '
-                .data.children[].data |
+            reddit_entries=$(jq -r '
+                .data.children[]?.data |
+                .id as $id |
                 (
                     .url_overridden_by_dest // .url,
                     (.media?.reddit_video?.fallback_url // empty),
                     (.preview?.reddit_video_preview?.fallback_url // empty)
-                )
-            ' 2>/dev/null \
-            | grep -Ei '\.(jpg|jpeg|png|webp|gif|gifv|mp4|webm)(\?.*)?$' \
-            | sed 's/\?.*$//' \
-            || true)
-        while IFS= read -r url; do
-            (( imported >= target )) && break || true
-            spinner_cancelled && break
-            [[ -z "$url" ]] && continue
-            local live=0
-            is_live_url "$url" && live=1
-            if (( live == 1 && imported_live >= target_live )); then
-                continue
-            fi
-            if (( live == 0 && imported_static >= target_static )); then
-                continue
-            fi
-            processed=$((processed + 1))
-            spinner_active
-            if download_image "$url"; then
-                imported=$((imported + 1))
-                if (( live == 1 )); then
-                    imported_live=$((imported_live + 1))
-                else
-                    imported_static=$((imported_static + 1))
-                fi
-            fi
-        done <<< "$reddit_urls"
-    done
+                ) | select(type == "string") | "\($id)\t\(.)"
+            ' "$reddit_tmp" 2>/dev/null \
+                | grep -Ei '\.(jpg|jpeg|png|webp|gif|gifv|mp4|webm)(\?.*)?$' \
+                | sed 's/\?.*$//' || true)
 
+            local post_id
+            while IFS=$'\t' read -r post_id url; do
+                (( imported >= target )) && break || true
+                spinner_cancelled && break
+                [[ -z "$url" ]] && continue
+                local live=0
+                is_live_url "$url" && live=1
+                if (( live == 1 && imported_live >= target_live )); then
+                    continue
+                fi
+                if (( live == 0 && imported_static >= target_static )); then
+                    continue
+                fi
+                processed=$((processed + 1))
+                spinner_active
+                local custom_name=""
+                if [[ "$url" == *"v.redd.it"* ]]; then
+                    local ext="${url##*.}"
+                    custom_name="reddit_${post_id}.${ext}"
+                fi
+                if download_image "$url" "$custom_name"; then
+                    imported=$((imported + 1))
+                    if (( live == 1 )); then
+                        imported_live=$((imported_live + 1))
+                    else
+                        imported_static=$((imported_static + 1))
+                    fi
+                fi
+            done <<< "$reddit_entries"
+        done
+        rm -f "$reddit_tmp"
+        spinner_idle
+    else
+        (( QUIET == 0 )) && print_info "reddit skipped (target already met)"
+    fi
+
+    # Step 5: GitHub wallpaper repos (recursive tree API)
     if (( ${#GITHUB_SOURCES[@]} > 0 )); then
-        print_step "fetch github wallpaper repos"
+        (( QUIET == 0 )) && print_step "fetch github wallpaper repos"
         if (( imported >= target )); then
-            print_info "github skipped (target already met)"
+            (( QUIET == 0 )) && print_info "github skipped (target already met)"
         else
             local source gh_urls
             for source in "${GITHUB_SOURCES[@]}"; do
                 (( imported >= target )) && break || true
                 spinner_cancelled && break
                 spinner_active
-                gh_urls=$(github_urls_for_source "$source" \
-                    | grep -Ei '\.(jpg|jpeg|png|webp|gif|mp4|webm)$' || true)
+                gh_urls=$(github_urls_for_source "$source" || true)
                 while IFS= read -r url; do
                     (( imported >= target )) && break || true
                     spinner_cancelled && break
@@ -1495,47 +2040,47 @@ cmd_fetch() {
             done
         fi
         spinner_idle
-
     fi
 
-    print_step "fill remaining slots"
-    if (( imported < target )); then
+    # Step 6: Fill remaining static slots only (preserve honest live ratio reporting)
+    (( QUIET == 0 )) && print_step "fill remaining static slots"
+    if (( imported_static < target_static && imported < target )); then
         for q in "${KEYWORDS[@]}"; do
-            (( imported >= target )) && break || true
+            (( imported_static >= target_static || imported >= target )) && break || true
             spinner_cancelled && break
-            urls=$(curl -A "$USER_AGENT" -sS \
-                "https://wallhaven.cc/api/v1/search?q=${q}&categories=111&purity=${WALLHAVEN_PURITY}&sorting=${WALLHAVEN_SORT}&atleast=${MIN_WIDTH}x${MIN_HEIGHT}" \
-                | jq -r '.data[].path' | head -n "$wallhaven_batch")
+            urls=$(curl -A "$USER_AGENT" --max-time "$FETCH_TIMEOUT" -sS \
+                "https://wallhaven.cc/api/v1/search?q=${q}&categories=111&purity=${WALLHAVEN_PURITY}&sorting=random&atleast=${MIN_WIDTH}x${MIN_HEIGHT}" \
+                2>/dev/null | jq -r '.data[]?.path // empty' 2>/dev/null | head -n "$wallhaven_batch" || true)
             while IFS= read -r url; do
-                (( imported >= target )) && break || true
+                (( imported_static >= target_static || imported >= target )) && break || true
                 spinner_cancelled && break
                 [[ -z "$url" ]] && continue
                 processed=$((processed + 1))
                 spinner_active
                 if download_image "$url"; then
                     imported=$((imported + 1))
-                    if is_live_url "$url"; then
-                        imported_live=$((imported_live + 1))
-                    else
-                        imported_static=$((imported_static + 1))
-                    fi
+                    imported_static=$((imported_static + 1))
                 fi
             done <<< "$urls"
         done
         spinner_idle
-
     else
-        print_info "fill skipped (target already met)"
+        (( QUIET == 0 )) && print_info "fill skipped (static target met)"
     fi
 
-    print_step "report status and warnings"
-    print_success "imported $imported/$target wallpaper(s) to inbox (live $imported_live, static $imported_static)"
-    if (( imported_live < target_live )); then
-        print_warn "live target not fully met (wanted $target_live, got $imported_live)"
+    (( QUIET == 0 )) && print_step "report status and warnings"
+    if (( QUIET == 0 )); then
+        print_success "imported $imported/$target wallpaper(s) to inbox (live $imported_live, static $imported_static)"
+        if (( imported_live < target_live )); then
+            print_warn "live target not fully met (wanted $target_live, got $imported_live)"
+        fi
+        duplicate_report
+        warn_if_over_limit
     fi
-    duplicate_report
-    warn_if_over_limit
-    log "fetch completed: imported=$imported"
+    if (( imported > 0 )); then
+        notify_user "wallctl fetch" "Imported $imported wallpaper(s) ($imported_live live, $imported_static static) to inbox"
+    fi
+    log "fetch completed: imported=$imported live=$imported_live static=$imported_static mode=$fetch_mode"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1606,11 +2151,24 @@ cmd_triage() {
 
     draw_screen "review ($source_pool)"
 
-    # Load file list
+    local filter_mode="all" # all | live | static
+
+    # Load file list (respecting filter_mode)
     triage_refresh_files() {
+        local -a raw_files=()
         shopt -s nullglob
-        files=("$source_dir"/*)
+        raw_files=("$source_dir"/*)
         shopt -u nullglob
+        files=()
+        local _f
+        for _f in "${raw_files[@]}"; do
+            [[ -f "$_f" ]] || continue
+            case "$filter_mode" in
+                live)   is_live_file "$_f" && files+=("$_f") || true ;;
+                static) ! is_live_file "$_f" && files+=("$_f") || true ;;
+                all|*)  files+=("$_f") ;;
+            esac
+        done
         total=${#files[@]}
     }
 
@@ -1792,6 +2350,9 @@ cmd_triage() {
         # Repaint status line
         printf '\033[%d;1H\033[2K' "$status_row" >/dev/tty 2>/dev/null
         printf '%b' "${BOLD}${MAGENTA}  review${RESET} ${DIM}($source_pool)${RESET}  " >/dev/tty 2>/dev/null
+        if [[ "$filter_mode" != "all" ]]; then
+            printf '%b' "${MAGENTA}[filter: $filter_mode]${RESET}  " >/dev/tty 2>/dev/null
+        fi
         printf '%b' "${DIM}page $page/$total_pages  |  $total wallpapers${RESET}" >/dev/tty 2>/dev/null
         if (( mc > 0 )); then
             printf '%b' "  ${BOLD}${CYAN}[$mc marked]${RESET}" >/dev/tty 2>/dev/null
@@ -1801,11 +2362,11 @@ cmd_triage() {
         printf '\033[?7l' >/dev/tty 2>/dev/null
         # Repaint footer line
         printf '\033[%d;1H\033[2K' "$footer_row" >/dev/tty 2>/dev/null
-        printf '%b' "  ${DIM}hjkl${RESET}/arrows navigate  " >/dev/tty 2>/dev/null
-        printf '%b' "${CYAN}space${RESET} mark  " >/dev/tty 2>/dev/null
-        printf '%b' "${GREEN}enter${RESET} expand  " >/dev/tty 2>/dev/null
+        printf '%b' "  ${DIM}hjkl${RESET} nav  " >/dev/tty 2>/dev/null
+        printf '%b' "${CYAN}space${RESET} mark  ${CYAN}M${RESET} page  ${CYAN}i${RESET} invert  ${MAGENTA}f${RESET} filter  " >/dev/tty 2>/dev/null
+        printf '%b' "${GREEN}enter${RESET} view  " >/dev/tty 2>/dev/null
         if (( mc > 0 )); then
-            printf '%b' "${GREEN}K${RESET} keep  ${MAGENTA}A${RESET} archive  ${RED}D${RESET} delete  " >/dev/tty 2>/dev/null
+            printf '%b' "${GREEN}K${RESET} keep  ${GREEN}R${RESET} keep-rest  ${MAGENTA}A${RESET} arch  ${RED}D${RESET} del  " >/dev/tty 2>/dev/null
         fi
         printf '%b' "${LIGHT_GREEN}u${RESET} undo  " >/dev/tty 2>/dev/null
         printf '%b' "${YELLOW}q${RESET} quit" >/dev/tty 2>/dev/null
@@ -1851,6 +2412,9 @@ cmd_triage() {
             local mc
             mc=$(triage_mark_count)
             printf '%b' "${BOLD}${MAGENTA}  review${RESET} ${DIM}($source_pool)${RESET}  "
+            if [[ "$filter_mode" != "all" ]]; then
+                printf '%b' "${MAGENTA}[filter: $filter_mode]${RESET}  "
+            fi
             printf '%b' "${DIM}page $page/$total_pages  |  $total wallpapers${RESET}"
             if (( mc > 0 )); then
                 printf '%b' "  ${BOLD}${CYAN}[$mc marked]${RESET}"
@@ -1866,11 +2430,11 @@ cmd_triage() {
             # Disable auto-wrap to prevent scroll when writing at bottom of scroll region
             printf '\033[?7l' >/dev/tty 2>/dev/null
             printf '\033[%d;1H\033[2K' "$footer_row_r" >/dev/tty 2>/dev/null
-            printf '%b' "  ${DIM}hjkl${RESET}/arrows navigate  " >/dev/tty 2>/dev/null
-            printf '%b' "${CYAN}space${RESET} mark  " >/dev/tty 2>/dev/null
-            printf '%b' "${GREEN}enter${RESET} expand  " >/dev/tty 2>/dev/null
+            printf '%b' "  ${DIM}hjkl${RESET} nav  " >/dev/tty 2>/dev/null
+            printf '%b' "${CYAN}space${RESET} mark  ${CYAN}M${RESET} page  ${CYAN}i${RESET} invert  ${MAGENTA}f${RESET} filter  " >/dev/tty 2>/dev/null
+            printf '%b' "${GREEN}enter${RESET} view  " >/dev/tty 2>/dev/null
             if (( mc > 0 )); then
-                printf '%b' "${GREEN}K${RESET} keep  ${MAGENTA}A${RESET} archive  ${RED}D${RESET} delete  " >/dev/tty 2>/dev/null
+                printf '%b' "${GREEN}K${RESET} keep  ${GREEN}R${RESET} keep-rest  ${MAGENTA}A${RESET} arch  ${RED}D${RESET} del  " >/dev/tty 2>/dev/null
             fi
             printf '%b' "${LIGHT_GREEN}u${RESET} undo  " >/dev/tty 2>/dev/null
             printf '%b' "${YELLOW}q${RESET} quit" >/dev/tty 2>/dev/null
@@ -2106,6 +2670,68 @@ cmd_triage() {
                 triage_bulk_action "keep"
                 need_full_redraw=1
                 ;;
+            R)
+                # Invert marks then keep (fast "mark bad ones, keep rest" workflow)
+                local _inv="" _ii
+                for (( _ii = 0; _ii < total; _ii++ )); do
+                    if ! _is_marked "$_ii"; then
+                        _inv="${_inv:+${_inv}|}${_ii}"
+                    fi
+                done
+                marked="$_inv"
+                triage_bulk_action "keep"
+                need_full_redraw=1
+                ;;
+            i|I)
+                # Invert marks across all filtered items
+                local _inv="" _ii
+                for (( _ii = 0; _ii < total; _ii++ )); do
+                    if ! _is_marked "$_ii"; then
+                        _inv="${_inv:+${_inv}|}${_ii}"
+                    fi
+                done
+                marked="$_inv"
+                need_full_redraw=1
+                ;;
+            M)
+                # Toggle mark on all items on current page
+                local _p_end=$(( page_start + per_page ))
+                (( _p_end > total )) && _p_end=$total || true
+                local _all_marked=1 _pi
+                for (( _pi = page_start; _pi < _p_end; _pi++ )); do
+                    if ! _is_marked "$_pi"; then
+                        _all_marked=0
+                        break
+                    fi
+                done
+                for (( _pi = page_start; _pi < _p_end; _pi++ )); do
+                    if (( _all_marked )); then
+                        _is_marked "$_pi" && triage_toggle_mark "$_pi" || true
+                    else
+                        ! _is_marked "$_pi" && triage_toggle_mark "$_pi" || true
+                    fi
+                done
+                need_full_redraw=1
+                ;;
+            f|F)
+                # Cycle filter: all -> live -> static -> all
+                case "$filter_mode" in
+                    all)    filter_mode="live" ;;
+                    live)   filter_mode="static" ;;
+                    static) filter_mode="all" ;;
+                esac
+                marked=""
+                cursor=0
+                page=1
+                triage_refresh_files
+                if (( total == 0 )); then
+                    print_warn "no $filter_mode wallpapers in $source_pool (resetting to all)"
+                    sleep 1
+                    filter_mode="all"
+                    triage_refresh_files
+                fi
+                need_full_redraw=1
+                ;;
             u|U)
                 triage_undo || true
                 triage_refresh_files
@@ -2115,9 +2741,13 @@ cmd_triage() {
                 printf "\n%b\n" "${BOLD}grid keys${RESET}"
                 printf "  ${GREEN}hjkl${RESET}/arrows  navigate cursor\n"
                 printf "  ${CYAN}space${RESET}        toggle mark on cursor\n"
+                printf "  ${CYAN}M${RESET}            mark/unmark all on page\n"
+                printf "  ${CYAN}i${RESET}            invert all marks\n"
+                printf "  ${MAGENTA}f${RESET}            cycle filter (all/live/static)\n"
                 printf "  ${GREEN}enter${RESET}        expand detail view\n"
                 printf "  ${DIM}1-9${RESET}          jump cursor to slot\n"
                 printf "  ${GREEN}K${RESET}            bulk keep marked items\n"
+                printf "  ${GREEN}R${RESET}            bulk keep UNMARKED items\n"
                 printf "  ${MAGENTA}A${RESET}            bulk archive marked items\n"
                 printf "  ${RED}D${RESET}            bulk delete marked items\n"
                 printf "  ${LIGHT_GREEN}u${RESET}            undo last action\n"
@@ -2555,14 +3185,18 @@ cmd_archive() {
     print_info "policy: age > ${age_days}d, batch ${batch}, max-current ${max_current}"
     print_info "current pool: $current_count wallpapers"
 
-    # Collect candidates sorted by mtime (oldest first)
+    # Collect candidates sorted by mtime (oldest first), skipping favorites
     local candidates=()
-    local scan_idx=0
+    local scan_idx=0 skipped_favs=0
     spinner_active
     while IFS= read -r -d '' file; do
         spinner_cancelled && break
         scan_idx=$((scan_idx + 1))
-         local mtime
+        if is_favorite "$file"; then
+            skipped_favs=$((skipped_favs + 1))
+            continue
+        fi
+        local mtime
         mtime=$(stat -c '%Y' "$file" 2>/dev/null || echo 0)
         spinner_active
         if (( mtime < cutoff_epoch )) || (( current_count > max_current )); then
@@ -2573,6 +3207,10 @@ cmd_archive() {
                   -o -iname '*.mp4' -o -iname '*.webm' \) -printf '%T@\t%p\0' \
               | sort -z -t$'\t' -k1,1n | cut -z -f2-)
     spinner_idle
+
+    if (( skipped_favs > 0 )); then
+        print_info "protected $skipped_favs favorite(s) from archiving"
+    fi
 
 
     if (( ${#candidates[@]} == 0 )); then
@@ -2618,6 +3256,7 @@ kill_live_wallpaper() {
     if command -v mpvpaper >/dev/null 2>&1; then
         pkill -x mpvpaper 2>/dev/null || true
     fi
+    rm -f "$CURRENT_LIVE_FILE"
 }
 
 # Helper to verify awww daemon is running and operational
@@ -2635,7 +3274,7 @@ ensure_awww_ready() {
         return 0
     fi
     # Daemon not running or not responsive, try to start it
-    awww-daemon >/dev/null 2>&1 &
+    setsid --fork awww-daemon >/dev/null 2>&1
     # Give it time to initialize
     sleep 1
     # Check again
@@ -2644,43 +3283,57 @@ ensure_awww_ready() {
 
 set_wallpaper() {
     local file="$1"
+    local record_history="${2:-1}"
+    # Seed history with the outgoing wallpaper on a fresh history file so `prev` works immediately
+    if (( record_history == 1 )) && [[ ! -s "$HISTORY_FILE" ]]; then
+        local outgoing_wp=""
+        outgoing_wp=$(get_current_wallpaper 2>/dev/null || true)
+        if [[ -n "$outgoing_wp" && -f "$outgoing_wp" && "$outgoing_wp" != "$file" ]]; then
+            history_push "$outgoing_wp"
+        fi
+    fi
     if is_live_file "$file"; then
         # Live wallpaper via mpvpaper
         if ! command -v mpvpaper >/dev/null 2>&1; then
             die "mpvpaper required for live wallpapers (install: paru -S mpvpaper)"
         fi
         kill_live_wallpaper
-        # Get focused monitor (compositor-aware)
-        local monitor
-        if [[ "${XDG_CURRENT_DESKTOP:-}" == "niri" ]]; then
-            monitor=$(niri msg outputs -j 2>/dev/null | jq -r '.[0].name' 2>/dev/null || echo "eDP-1")
-        else
-            monitor=$(hyprctl monitors -j 2>/dev/null | jq -r '.[0].name' 2>/dev/null || echo "eDP-1")
+        local monitor="${LIVE_MONITORS:-*}"
+        if [[ "$monitor" == "focused" ]]; then
+            if [[ "${XDG_CURRENT_DESKTOP:-}" == "niri" ]]; then
+                monitor=$(niri msg outputs -j 2>/dev/null | jq -r '.[0].name' 2>/dev/null || echo "*")
+            else
+                monitor=$(hyprctl monitors -j 2>/dev/null | jq -r '(.[] | select(.focused == true) | .name) // .[0].name' 2>/dev/null || echo "*")
+            fi
         fi
-        mpvpaper -o "no-audio loop" "$monitor" "$file" &
-        disown
+        # setsid --fork detaches mpvpaper so wallctl's cleanup() trap won't kill it
+        setsid --fork mpvpaper -o "no-audio loop hwdec=auto panscan=1.0" "$monitor" "$file" >/dev/null 2>&1
+        mkdir -p "$STATE_DIR"
+        printf '%s\n' "$file" > "$CURRENT_LIVE_FILE"
+        (( record_history == 1 )) && history_push "$file"
         print_success "live wallpaper set: $(basename "$file") (mpvpaper on $monitor)"
+        notify_user "Live Wallpaper" "$(basename "$file")"
     else
         # Static wallpaper via awww
         if ! command -v awww >/dev/null 2>&1; then
             die "awww required for static wallpapers"
         fi
         kill_live_wallpaper
-        
+
         # Ensure awww daemon is ready before applying
         if ! ensure_awww_ready; then
             die "awww daemon failed to start or become operational"
         fi
-        
+
         # Apply wallpaper
         if awww img "$file" --transition-type wipe --transition-duration 1 >/dev/null 2>&1; then
+            (( record_history == 1 )) && history_push "$file"
             # Verify wallpaper was actually applied
-            sleep 0.5
-            if CURRENT=$(awww query 2>/dev/null); then
-                # Success - wallpaper was applied and awww confirmed it
+            sleep 0.3
+            if awww query >/dev/null 2>&1; then
                 print_success "wallpaper set: $(basename "$file")"
+                notify_user "Wallpaper" "$(basename "$file")"
             else
-                # awww command succeeded but query failed - daemon may have crashed
                 print_warn "wallpaper set but awww query failed - daemon may be unstable"
             fi
         else
@@ -2690,7 +3343,28 @@ set_wallpaper() {
 }
 
 get_current_wallpaper() {
-    # Try awww query first (most reliable when daemon is running)
+    # Check running mpvpaper FIRST (awww-daemon stays running underneath it)
+    if pgrep -x mpvpaper >/dev/null 2>&1; then
+        if [[ -f "$CURRENT_LIVE_FILE" ]]; then
+            local live_path
+            live_path=$(<"$CURRENT_LIVE_FILE")
+            if [[ -n "$live_path" && -f "$live_path" ]]; then
+                printf '%s\n' "$live_path"
+                return 0
+            fi
+        fi
+        local mpv_pid mpv_path=""
+        mpv_pid=$(pgrep -xo mpvpaper 2>/dev/null || true)
+        if [[ -n "$mpv_pid" && -r "/proc/${mpv_pid}/cmdline" ]]; then
+            mpv_path=$(tr '\0' '\n' < "/proc/${mpv_pid}/cmdline" | awk 'NF {last=$0} END {print last}')
+            if [[ -n "$mpv_path" && -f "$mpv_path" ]]; then
+                printf '%s\n' "$mpv_path"
+                return 0
+            fi
+        fi
+    fi
+
+    # Try awww query next (most reliable for static wallpapers)
     if command -v awww >/dev/null 2>&1; then
         local awww_out
         awww_out=$(awww query 2>/dev/null || true)
@@ -2718,16 +3392,6 @@ get_current_wallpaper() {
         done
     fi
 
-    # Fallback: check for running mpvpaper
-    if command -v mpvpaper >/dev/null 2>&1; then
-        local mpv_path
-        mpv_path=$(ps -eo args= 2>/dev/null | grep -m1 '[m]pvpaper' | awk '{print $NF}' || true)
-        if [[ -n "$mpv_path" && -f "$mpv_path" ]]; then
-            printf '%s\n' "$mpv_path"
-            return 0
-        fi
-    fi
-
     return 1
 }
 
@@ -2750,13 +3414,19 @@ cmd_remove() {
                 no_replace=1
                 shift
                 ;;
+            --notify)
+                NOTIFY_ENABLED=1
+                shift
+                ;;
             *)
-                die "Unknown remove flag: $1\nUsage: $SCRIPT_NAME remove [-y|--yes] [--no-replace]"
+                die "Unknown remove flag: $1\nUsage: $SCRIPT_NAME remove [-y|--yes] [--no-replace] [--notify]"
                 ;;
         esac
     done
 
-    draw_screen "remove current wallpaper"
+    if [[ -t 1 ]]; then
+        draw_screen "remove current wallpaper"
+    fi
 
     local current_wp
     if ! current_wp=$(get_current_wallpaper); then
@@ -2765,6 +3435,12 @@ cmd_remove() {
 
     local bname
     bname=$(basename "$current_wp")
+
+    if is_favorite "$current_wp" && (( force == 0 )); then
+        print_warn "$bname is pinned as a favorite! (use -y to force remove, or unpin with: $SCRIPT_NAME fav remove)"
+        notify_user "wallctl remove" "Refused: $bname is a favorite"
+        return 1
+    fi
 
     # Determine which pool the wallpaper belongs to
     local pool="unknown"
@@ -2785,14 +3461,17 @@ cmd_remove() {
     size=$(du -h "$current_wp" | awk '{print $1}')
     print_info "size: $size"
 
-    # Show a preview if it's a static wallpaper and chafa is available
-    if ! is_live_file "$current_wp" && command -v chafa >/dev/null 2>&1; then
-        printf "\n"
-        spinner_active
-        chafa -f "$(detect_chafa_format)" -s 60x18 "$current_wp" || true
-        spinner_idle
-
-        printf "\n"
+    # Show a preview (static or live thumbnail) if chafa is available
+    if [[ -t 1 ]] && command -v chafa >/dev/null 2>&1; then
+        local thumb
+        thumb=$(get_thumbnail "$current_wp" 2>/dev/null || true)
+        if [[ -n "$thumb" && -f "$thumb" ]]; then
+            printf "\n"
+            spinner_active
+            chafa -f "$(detect_chafa_format)" -s 60x18 "$thumb" || true
+            spinner_idle
+            printf "\n"
+        fi
     fi
 
     # Confirm unless --yes
@@ -2810,11 +3489,13 @@ cmd_remove() {
         fi
     fi
 
-    # Soft-delete: move to trash
+    # Soft-delete: move to trash (and unpin if favorited)
+    fav_remove "$current_wp"
     local trash_name="${pool}__${bname}"
     mkdir -p "$TRASH_DIR"
     mv "$current_wp" "$TRASH_DIR/$trash_name"
     print_success "trashed: $bname"
+    notify_user "Wallpaper Trashed" "$bname"
     log "remove: trashed $current_wp -> $TRASH_DIR/$trash_name"
 
     # Set a new random wallpaper unless --no-replace
@@ -2830,6 +3511,115 @@ cmd_remove() {
     fi
 
     print_info "restore with: $SCRIPT_NAME trash (file is in soft-delete trash)"
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# cmd_fav / cmd_next / cmd_prev (keybind-friendly daily controls)
+# ─────────────────────────────────────────────────────────────────────────────
+
+cmd_fav() {
+    load_config
+    NO_PAUSE=1
+    CLEAR_ON_EXIT=0
+    local action="toggle"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            add|remove|toggle|list)
+                action="$1"
+                shift
+                ;;
+            --notify)
+                NOTIFY_ENABLED=1
+                shift
+                ;;
+            *)
+                die "Usage: $SCRIPT_NAME fav [add|remove|toggle|list] [--notify]"
+                ;;
+        esac
+    done
+
+    if [[ "$action" == "list" ]]; then
+        if [[ -t 1 ]]; then
+            draw_screen "favorites"
+        fi
+        local count=0 line
+        while IFS= read -r line; do
+            [[ -n "$line" && -f "$line" ]] || continue
+            printf "  ★ %s\n" "$line"
+            count=$((count + 1))
+        done < "$FAVORITES_FILE"
+        print_info "$count favorite(s)"
+        return 0
+    fi
+
+    local current_wp
+    if ! current_wp=$(get_current_wallpaper); then
+        die "could not detect current wallpaper"
+    fi
+    local bname
+    bname=$(basename "$current_wp")
+
+    case "$action" in
+        add)
+            fav_add "$current_wp"
+            print_success "favorited: $bname"
+            notify_user "Wallpaper Favorited" "★ $bname"
+            ;;
+        remove)
+            fav_remove "$current_wp"
+            print_info "unfavorited: $bname"
+            notify_user "Wallpaper Unfavorited" "$bname"
+            ;;
+        toggle)
+            if is_favorite "$current_wp"; then
+                fav_remove "$current_wp"
+                print_info "unfavorited: $bname"
+                notify_user "Wallpaper Unfavorited" "$bname"
+            else
+                fav_add "$current_wp"
+                print_success "favorited: $bname"
+                notify_user "Wallpaper Favorited" "★ $bname"
+            fi
+            ;;
+    esac
+}
+
+cmd_next() {
+    load_config
+    NO_PAUSE=1
+    CLEAR_ON_EXIT=0
+    local pick_mode="auto"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --live)   pick_mode="live"; shift ;;
+            --static) pick_mode="static"; shift ;;
+            --notify) NOTIFY_ENABLED=1; shift ;;
+            *) die "Usage: $SCRIPT_NAME next [--live|--static] [--notify]" ;;
+        esac
+    done
+    local wp
+    if ! wp=$(pick_random_wallpaper "$ROTATION_POOL" "$pick_mode"); then
+        die "no matching ($pick_mode) wallpaper in pool: $ROTATION_POOL"
+    fi
+    set_wallpaper "$wp"
+}
+
+cmd_prev() {
+    load_config
+    NO_PAUSE=1
+    CLEAR_ON_EXIT=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --notify) NOTIFY_ENABLED=1; shift ;;
+            *) die "Usage: $SCRIPT_NAME prev [--notify]" ;;
+        esac
+    done
+    local prev_wp
+    if ! prev_wp=$(history_pop_prev); then
+        notify_user "wallctl prev" "No previous wallpaper in history"
+        die "no previous wallpaper in history"
+    fi
+    set_wallpaper "$prev_wp" 0
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2965,6 +3755,9 @@ browse_render_page() {
         fi
         if [[ -n "$mark" ]]; then
             prefix+="✓ "
+        fi
+        if is_live_file "$f"; then
+            prefix+="[LIVE] "
         fi
         local label="${prefix}$((i + 1))) ${bname}"
         (( ${#label} > BROWSE_THUMB_W )) && label="${label:0:$((BROWSE_THUMB_W - 3))}..." || true
@@ -3157,6 +3950,9 @@ browse_update_label() {
     fi
     if (( is_marked )); then
         prefix+="✓ "
+    fi
+    if is_live_file "$bname"; then
+        prefix+="[LIVE] "
     fi
     local label="${prefix}$((idx + 1))) ${bname}"
     (( ${#label} > BROWSE_THUMB_W )) && label="${label:0:$((BROWSE_THUMB_W - 3))}..." || true
@@ -3668,12 +4464,27 @@ cmd_browse() {
 cmd_apply() {
     load_config
     local mode="random"
+    local pick_filter="auto" # auto | live | static
     local target_file=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --pick)
                 mode="pick"
+                shift
+                ;;
+            --live)
+                mode="random"
+                pick_filter="live"
+                shift
+                ;;
+            --static)
+                mode="random"
+                pick_filter="static"
+                shift
+                ;;
+            --notify)
+                NOTIFY_ENABLED=1
                 shift
                 ;;
             random)
@@ -3692,14 +4503,15 @@ cmd_apply() {
         esac
     done
 
-    draw_screen "apply wallpaper"
+    if [[ -t 1 ]]; then
+        draw_screen "apply wallpaper"
+    fi
 
     case "$mode" in
         file)
             spinner_active
             set_wallpaper "$target_file"
             spinner_idle
-
             ;;
         pick)
             if ! command -v nsxiv >/dev/null 2>&1; then
@@ -3720,18 +4532,16 @@ cmd_apply() {
             spinner_active
             set_wallpaper "$picked"
             spinner_idle
-
             ;;
         random)
             spinner_active
             local wallpaper
-            if ! wallpaper=$(pick_random_wallpaper "$ROTATION_POOL"); then
-                die "no wallpapers available in pool: $ROTATION_POOL"
+            if ! wallpaper=$(pick_random_wallpaper "$ROTATION_POOL" "$pick_filter"); then
+                die "no matching ($pick_filter) wallpapers available in pool: $ROTATION_POOL"
             fi
             spinner_active
             set_wallpaper "$wallpaper"
             spinner_idle
-
             ;;
     esac
 }
@@ -3812,33 +4622,28 @@ start_overlay_screensaver() {
 
 cmd_restore() {
     load_config
+    NO_PAUSE=1
+    CLEAR_ON_EXIT=0
 
-    # Ensure awww daemon is running first
-    if ! ensure_awww_ready; then
-        die "awww daemon failed to start or become operational"
+    # Try to restore last wallpaper (live or static)
+    local last_wallpaper=""
+    if [[ -f "$CURRENT_LIVE_FILE" ]]; then
+        last_wallpaper=$(<"$CURRENT_LIVE_FILE")
     fi
-
-    # Try to restore last wallpaper from awww cache
-    local last_wallpaper
-    if last_wallpaper=$(get_current_wallpaper 2>/dev/null) && [[ -f "$last_wallpaper" ]]; then
-        awww img "$last_wallpaper" --transition-type wipe --transition-duration 1 >/dev/null 2>&1
-        print_success "wallpaper restored: $(basename "$last_wallpaper")"
+    if [[ -z "$last_wallpaper" || ! -f "$last_wallpaper" ]]; then
+        last_wallpaper=$(get_current_wallpaper 2>/dev/null || true)
+    fi
+    if [[ -n "$last_wallpaper" && -f "$last_wallpaper" ]]; then
+        set_wallpaper "$last_wallpaper" 0
         return 0
     fi
 
-    # Fallback: pick a random wallpaper from the current pool
-    local pool_files=()
-    shopt -s nullglob
-    pool_files=("$WALLPAPER_DIR_CURRENT"/*)
-    shopt -u nullglob
-
-    if (( ${#pool_files[@]} == 0 )); then
-        die "no wallpapers in current pool and no cached wallpaper to restore"
+    # Fallback: pick a random wallpaper from the rotation pool
+    local random_wall
+    if ! random_wall=$(pick_random_wallpaper "$ROTATION_POOL"); then
+        die "no wallpapers in $ROTATION_POOL pool and no cached wallpaper to restore"
     fi
-
-    local random_wall="${pool_files[$RANDOM % ${#pool_files[@]}]}"
-    awww img "$random_wall" --transition-type wipe --transition-duration 1 >/dev/null 2>&1
-    print_success "wallpaper applied (random): $(basename "$random_wall")"
+    set_wallpaper "$random_wall" 0
 }
 
 cmd_screensaver() {
@@ -3939,6 +4744,9 @@ cmd_screensaver() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 rotation_is_running() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet wallctl-rotate.service 2>/dev/null; then
+        return 0
+    fi
     [[ -f "$ROTATION_LOCK_FILE" ]] || return 1
     local pid
     pid=$(cat "$ROTATION_LOCK_FILE" 2>/dev/null || true)
@@ -3947,42 +4755,54 @@ rotation_is_running() {
     return 1
 }
 
+_rotation_foreground_loop() {
+    local interval="${1:-$ROTATION_INTERVAL}"
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$$" > "$ROTATION_LOCK_FILE"
+    trap 'rm -f "$ROTATION_LOCK_FILE"; exit 0' EXIT INT TERM
+    log "rotation daemon started: pid=$$ interval=${interval}s pool=${ROTATION_POOL}"
+    while :; do
+        sleep "$interval"
+        # Skip rotation while screensaver is active
+        if screensaver_is_running; then
+            continue
+        fi
+        # Reload config in case user changed interval/pool/live-ratio
+        load_config
+        interval="${1:-$ROTATION_INTERVAL}"
+        local wp
+        if wp=$(pick_random_wallpaper "$ROTATION_POOL"); then
+            set_wallpaper "$wp" >/dev/null 2>&1 || log "rotation daemon: failed to set $wp"
+        fi
+    done
+}
+
 cmd_rotate() {
     local action="${1:-start}"
+    shift || true
     load_config
     NO_PAUSE=1
     CLEAR_ON_EXIT=0
     case "$action" in
+        daemon)
+            local override_interval="${1:-}"
+            spinner_stop 2>/dev/null || true
+            _rotation_foreground_loop "$override_interval"
+            ;;
         start)
-            if rotation_is_running; then
-                log "rotate start ignored: already running"
-                print_info "rotation already running (pid=$(cat "$ROTATION_LOCK_FILE"))"
+            if command -v systemctl >/dev/null 2>&1 && [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/wallctl-rotate.service" ]]; then
+                systemctl --user start wallctl-rotate.service
+                print_success "rotation service started (systemd: wallctl-rotate.service)"
                 return 0
             fi
-            # Write a small self-contained daemon script so we don't need to
-            # source the entire wallctl binary (which calls main "$@" at EOF).
-            local daemon_script="$STATE_DIR/rotation-daemon.sh"
-            mkdir -p "$STATE_DIR"
-            cat > "$daemon_script" <<DAEMON_EOF
-#!/usr/bin/env bash
-LOCK_FILE='$ROTATION_LOCK_FILE'
-SCREENSAVER_LOCK='$LOCK_FILE'
-INTERVAL='$ROTATION_INTERVAL'
-WALLCTL='$SCRIPT_NAME'
-printf '%s\n' "\$\$" > "\$LOCK_FILE"
-trap 'rm -f "\$LOCK_FILE"; exit 0' EXIT INT TERM
-while :; do
-    sleep "\$INTERVAL"
-    # Skip rotation while screensaver is active
-    if [[ -f "\$SCREENSAVER_LOCK" ]]; then
-        pid=\$(awk -F: '{print \$1}' "\$SCREENSAVER_LOCK" 2>/dev/null)
-        kill -0 "\$pid" 2>/dev/null && continue
-    fi
-    "\$WALLCTL" apply random >/dev/null 2>&1 || true
-done
-DAEMON_EOF
-            chmod +x "$daemon_script"
-            setsid --fork bash "$daemon_script" >/dev/null 2>&1
+            if rotation_is_running; then
+                log "rotate start ignored: already running"
+                print_info "rotation already running (pid=$(cat "$ROTATION_LOCK_FILE" 2>/dev/null || echo systemd))"
+                return 0
+            fi
+            local wallctl_bin
+            wallctl_bin=$(readlink -f "${BASH_SOURCE[0]}")
+            setsid --fork "$wallctl_bin" rotate daemon >/dev/null 2>&1
             local i=0
             while (( i < 20 )); do
                 rotation_is_running && break
@@ -3990,7 +4810,7 @@ DAEMON_EOF
                 (( i++ ))
             done
             if rotation_is_running; then
-                log "rotate start ok: interval=${ROTATION_INTERVAL}s pool=${ROTATION_POOL} pid=$(cat "$ROTATION_LOCK_FILE")"
+                log "rotate start ok: interval=${ROTATION_INTERVAL}s pool=${ROTATION_POOL} pid=$(cat "$ROTATION_LOCK_FILE" 2>/dev/null || echo unknown)"
                 print_success "rotation daemon started (every ${ROTATION_INTERVAL}s, pool=${ROTATION_POOL})"
             else
                 log "rotate start failed: daemon did not write lock file"
@@ -3998,10 +4818,17 @@ DAEMON_EOF
             fi
             ;;
         stop)
+            if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet wallctl-rotate.service 2>/dev/null; then
+                systemctl --user stop wallctl-rotate.service
+                rm -f "$ROTATION_LOCK_FILE"
+                log "rotate stop ok: systemd service stopped"
+                print_success "rotation service stopped"
+                return 0
+            fi
             if rotation_is_running; then
                 local pid
                 pid=$(cat "$ROTATION_LOCK_FILE" 2>/dev/null || true)
-                kill "$pid" 2>/dev/null || true
+                [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
                 rm -f "$ROTATION_LOCK_FILE"
                 log "rotate stop ok: pid=${pid:-unknown}"
                 print_success "rotation daemon stopped"
@@ -4018,13 +4845,149 @@ DAEMON_EOF
             ;;
         status)
             if rotation_is_running; then
-                print_info "rotation: on (interval=${ROTATION_INTERVAL}s pool=${ROTATION_POOL} pid=$(cat "$ROTATION_LOCK_FILE"))"
+                local src="daemon"
+                if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet wallctl-rotate.service 2>/dev/null; then
+                    src="systemd"
+                fi
+                print_info "rotation: on ($src, interval=${ROTATION_INTERVAL}s pool=${ROTATION_POOL})"
             else
                 print_info "rotation: off (interval=${ROTATION_INTERVAL}s pool=${ROTATION_POOL})"
             fi
             ;;
         *)
-            die "Usage: $SCRIPT_NAME rotate {start|stop|toggle|status}"
+            die "Usage: $SCRIPT_NAME rotate {start|stop|toggle|status|daemon}"
+            ;;
+    esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# cmd_auto  (systemd user timers & hands-off maintenance)
+# ─────────────────────────────────────────────────────────────────────────────
+
+auto_is_enabled() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl --user is-enabled --quiet wallctl-fetch.timer 2>/dev/null || \
+    systemctl --user is-enabled --quiet wallctl-maint.timer 2>/dev/null
+}
+
+_auto_write_units() {
+    local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    local wallctl_bin
+    wallctl_bin=$(readlink -f "${BASH_SOURCE[0]}")
+    mkdir -p "$unit_dir"
+
+    cat > "$unit_dir/wallctl-fetch.service" <<EOF
+[Unit]
+Description=wallctl scheduled wallpaper fetch
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$wallctl_bin fetch --quiet --notify
+EOF
+
+    cat > "$unit_dir/wallctl-fetch.timer" <<EOF
+[Unit]
+Description=Run wallctl fetch periodically
+
+[Timer]
+OnCalendar=$AUTO_FETCH_SCHEDULE
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    cat > "$unit_dir/wallctl-maint.service" <<EOF
+[Unit]
+Description=wallctl scheduled pool maintenance (dedupe, archive, trash purge)
+
+[Service]
+Type=oneshot
+ExecStart=$wallctl_bin auto run-maint
+EOF
+
+    cat > "$unit_dir/wallctl-maint.timer" <<EOF
+[Unit]
+Description=Run wallctl maintenance periodically
+
+[Timer]
+OnCalendar=$AUTO_MAINT_SCHEDULE
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    cat > "$unit_dir/wallctl-rotate.service" <<EOF
+[Unit]
+Description=wallctl background wallpaper rotation daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=$wallctl_bin rotate daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+}
+
+cmd_auto() {
+    local action="${1:-status}"
+    load_config
+    NO_PAUSE=1
+    CLEAR_ON_EXIT=0
+
+    case "$action" in
+        enable)
+            require_command systemctl
+            if [[ -t 1 ]]; then
+                draw_screen "automation"
+            fi
+            _auto_write_units
+            systemctl --user daemon-reload
+            systemctl --user enable --now wallctl-fetch.timer wallctl-maint.timer wallctl-rotate.service
+            print_success "enabled wallctl-fetch.timer ($AUTO_FETCH_SCHEDULE), wallctl-maint.timer ($AUTO_MAINT_SCHEDULE), and wallctl-rotate.service"
+            log "auto: enabled systemd user units"
+            ;;
+        disable)
+            require_command systemctl
+            if [[ -t 1 ]]; then
+                draw_screen "automation"
+            fi
+            systemctl --user disable --now wallctl-fetch.timer wallctl-maint.timer wallctl-rotate.service 2>/dev/null || true
+            print_success "disabled wallctl systemd timers and rotation service"
+            log "auto: disabled systemd user units"
+            ;;
+        status)
+            require_command systemctl
+            if [[ -t 1 ]]; then
+                draw_screen "automation status"
+            fi
+            local u state
+            for u in wallctl-fetch.timer wallctl-maint.timer wallctl-rotate.service; do
+                state=$(systemctl --user is-active "$u" 2>/dev/null || true)
+                [[ -z "$state" ]] && state="inactive"
+                printf "  %-26s %s\n" "$u" "$state"
+            done
+            printf "\n"
+            systemctl --user list-timers --all 'wallctl-*' 2>/dev/null || true
+            ;;
+        run-maint)
+            QUIET=1
+            log "auto maint: starting dedupe, archive, and trash purge"
+            cmd_dedupe --apply >/dev/null 2>&1 || true
+            cmd_archive --apply >/dev/null 2>&1 || true
+            purge_trash >/dev/null 2>&1 || true
+            log "auto maint: completed"
+            ;;
+        *)
+            die "Usage: $SCRIPT_NAME auto {enable|disable|status|run-maint}"
             ;;
     esac
 }
@@ -4062,12 +5025,16 @@ cmd_config() {
         printf "  13) screensaver mode     %s\n" "$SCREENSAVER_MODE"
         printf "  14) image viewer         %s\n" "${WALLCTL_VIEWER:-auto}"
         printf "  19) rotation interval    %ss\n" "$ROTATION_INTERVAL"
+        printf "  20) live monitors        %s\n" "$LIVE_MONITORS"
+        printf "  21) live on battery      %s\n" "$( (( LIVE_ON_BATTERY )) && echo yes || echo no)"
+        printf "  22) desktop notify       %s\n" "$( (( WALLCTL_NOTIFY )) && echo yes || echo no)"
 
         print_section "Advanced"
         printf "  15) hash retention       %sd\n" "$HASH_RETENTION_DAYS"
         printf "  16) archive age          %sd\n" "$ARCHIVE_AGE_DAYS"
         printf "  17) archive batch        %s\n" "$ARCHIVE_BATCH"
         printf "  18) user agent           %s\n" "$USER_AGENT"
+        printf "  23) pexels api key       %s\n" "$( [[ -n "$PEXELS_API_KEY" ]] && echo "[set]" || echo "[none]")"
 
         printf "\n"
         printf "  e) edit config file    s) save    q) quit\n\n"
@@ -4193,6 +5160,34 @@ cmd_config() {
                 read -r value
                 [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 60 )) && ROTATION_INTERVAL="$value" || print_warn "invalid seconds (min 60)"
                 ;;
+            20)
+                printf "live monitors (* for all, focused, or output name like eDP-1): "
+                read -r value
+                [[ -n "$value" ]] && LIVE_MONITORS="$value" || true
+                ;;
+            21)
+                printf "allow live wallpapers on battery (yes/no): "
+                read -r value
+                case "$value" in
+                    yes|y|1) LIVE_ON_BATTERY=1 ;;
+                    no|n|0) LIVE_ON_BATTERY=0 ;;
+                    *) print_warn "invalid input" ;;
+                esac
+                ;;
+            22)
+                printf "enable desktop notifications (yes/no): "
+                read -r value
+                case "$value" in
+                    yes|y|1) WALLCTL_NOTIFY=1 ;;
+                    no|n|0) WALLCTL_NOTIFY=0 ;;
+                    *) print_warn "invalid input" ;;
+                esac
+                ;;
+            23)
+                printf "pexels api key (empty to clear): "
+                read -r value
+                PEXELS_API_KEY="$value"
+                ;;
             e|E)
                 ${EDITOR:-nano} "$CONFIG_FILE"
                 load_config
@@ -4232,14 +5227,14 @@ cmd_menu() {
 
         local menu_choice=0
         if menu_select menu_choice \
-            "1) download           fetch new wallpapers" \
+            "1) download           fetch mixed / live / import URL" \
             "2) review             triage inbox ($DASH_NEW_COUNT pending)" \
             "3) browse             thumbnail grid browser" \
             "4) archive            move aging wallpapers to old" \
             "5) dedupe             find/remove duplicates" \
-            "6) screensaver        start | stop | toggle" \
-            "7) apply              set a wallpaper now" \
-            "8) remove             trash current wallpaper" \
+            "6) playback           screensaver | rotation | auto timers" \
+            "7) apply              random | live | static | pick | prev" \
+            "8) current            favorite | remove current wallpaper" \
             "9) config             edit settings"; then
             :
         else
@@ -4248,7 +5243,27 @@ cmd_menu() {
 
         case "$menu_choice" in
             1)
-                cmd_fetch
+                local dl_choice=0
+                printf "\n"
+                if menu_select dl_choice \
+                    "mixed           fetch live + static (LIVE_RATIO=${LIVE_RATIO}%)" \
+                    "live only       fetch live wallpaper loops" \
+                    "static only     fetch static wallpapers" \
+                    "import url      download a single URL via yt-dlp/curl"; then
+                    case "$dl_choice" in
+                        1) cmd_fetch ;;
+                        2) cmd_fetch --live-only ;;
+                        3) cmd_fetch --static-only ;;
+                        4)
+                            printf '\033[?25h'
+                            printf "  url: "
+                            local imp_url
+                            read -r imp_url
+                            [[ -n "$imp_url" ]] && cmd_import "$imp_url"
+                            ;;
+                    esac
+                    menu_pause
+                fi
                 ;;
             2)
                 cmd_triage --pool "$REVIEW_POOL"
@@ -4269,6 +5284,7 @@ cmd_menu() {
                 ;;
             4)
                 cmd_archive
+                menu_pause
                 ;;
             5)
                 local dedupe_choice=0
@@ -4290,32 +5306,43 @@ cmd_menu() {
                 fi
                 ;;
             6)
-                local ss_choice=0
+                local pb_choice=0
                 printf "\n"
-                if menu_select ss_choice \
-                    "start" \
-                    "stop" \
-                    "toggle" \
-                    "status"; then
-                    case "$ss_choice" in
-                        1) cmd_screensaver start ;;
-                        2) cmd_screensaver stop ;;
-                        3) cmd_screensaver toggle ;;
-                        4) cmd_screensaver status ;;
+                if menu_select pb_choice \
+                    "rotation toggle     start/stop background rotation" \
+                    "auto enable         enable weekly fetch + maint + rotate timers" \
+                    "auto disable        disable systemd timers & rotation" \
+                    "auto status         show systemd timer status" \
+                    "screensaver toggle  start/stop screensaver" \
+                    "screensaver status  show screensaver status"; then
+                    case "$pb_choice" in
+                        1) cmd_rotate toggle ;;
+                        2) cmd_auto enable ;;
+                        3) cmd_auto disable ;;
+                        4) cmd_auto status ;;
+                        5) cmd_screensaver toggle ;;
+                        6) cmd_screensaver status ;;
                     esac
+                    menu_pause
                 fi
                 ;;
             7)
                 local apply_choice=0
                 printf "\n"
                 if menu_select apply_choice \
-                    "random          set a random wallpaper" \
+                    "random          set a random wallpaper (weighted)" \
+                    "live            set a random live wallpaper" \
+                    "static          set a random static wallpaper" \
+                    "previous        jump back to previous wallpaper" \
                     "pick            choose from thumbnails" \
                     "path            enter a file path"; then
                     case "$apply_choice" in
                         1) cmd_apply random ;;
-                        2) cmd_apply --pick ;;
-                        3)
+                        2) cmd_apply --live ;;
+                        3) cmd_apply --static ;;
+                        4) cmd_prev ;;
+                        5) cmd_apply --pick ;;
+                        6)
                             printf '\033[?25h'
                             printf "  path: "
                             local apply_path
@@ -4326,7 +5353,19 @@ cmd_menu() {
                 fi
                 ;;
             8)
-                cmd_remove
+                local cur_choice=0
+                printf "\n"
+                if menu_select cur_choice \
+                    "favorite toggle     pin/unpin current wallpaper" \
+                    "favorites list      show all pinned favorites" \
+                    "remove current      soft-delete current wallpaper"; then
+                    case "$cur_choice" in
+                        1) cmd_fav toggle ;;
+                        2) cmd_fav list ;;
+                        3) cmd_remove ;;
+                    esac
+                    menu_pause
+                fi
                 ;;
             9)
                 cmd_config
@@ -4348,12 +5387,21 @@ Usage:
 
 Commands:
   menu                          Interactive menu (default)
-  fetch [--limit N]             Download into inbox (new pool)
+  fetch [--limit N] [--live-only|--static-only] [--quiet] [--notify]
+                                Download into inbox (new pool)
+  import <url> [--pool new|current] [--notify]
+                                Import a single image or live video URL
   triage [--pool new|current|old]
-                                 Thumbnail grid review with bulk actions
-  apply [file|random|--pick]    Set a wallpaper immediately
+                                Thumbnail grid review with bulk actions
+  apply [file|random|--live|--static|--pick] [--notify]
+                                Set a wallpaper immediately
+  next [--live|--static] [--notify]
+                                Apply next random wallpaper (with history)
+  prev [--notify]               Restore previous wallpaper from history
+  fav [add|remove|toggle|list] [--notify]
+                                Pin/unpin current wallpaper as favorite
   archive [--apply] [--age-days N] [--batch N] [--max-current N]
-                                Move aging wallpapers to old pool
+                                Move aging wallpapers to old pool (protects favorites)
   status                        Show pool counts and runtime state
   list [new|current|old|all]    List files by pool
   dedupe [--apply] [--new-only|--all] [--details]
@@ -4361,19 +5409,21 @@ Commands:
   migrate [--dry-run] [--to-new|--to-current]
                                 Move loose wallpapers into a pool
   trash [--list|--purge]        View or empty the soft-delete trash
-  remove [-y|--yes] [--no-replace]
+  remove [-y|--yes] [--no-replace] [--notify]
                                 Soft-delete the current wallpaper
   browse [--pool new|current|old]
                                 Thumbnail grid browser with actions
   config                        Edit runtime configuration
   screensaver {start|stop|toggle|status}
                                 Control pseudo-screensaver loop
-  rotate {start|stop|toggle|status}
+  rotate {start|stop|toggle|status|daemon}
                                 Control background wallpaper rotation daemon
+  auto {enable|disable|status|run-maint}
+                                Manage systemd user timers for hands-off automation
   help                          Show this help
 
 Review keys (grid):
-  1-9=review  space=mark  k=keep  a=archive  d=delete  h/l=page  q=quit
+  hjkl=nav  space=mark  M=page  i=invert  f=filter  K=keep  R=keep-rest  A=archive  D=delete  u=undo  q=quit
 
 Review keys (detail):
   Enter=keep  a=archive  d=delete  h/l=nav  v=viewer  q=grid
@@ -4414,8 +5464,12 @@ main() {
     case "$cmd" in
         menu) cmd_menu "$@" ;;
         fetch|download) cmd_fetch "$@" ;;
+        import) cmd_import "$@" ;;
         triage|review) cmd_triage "$@" ;;
         apply) cmd_apply "$@" ;;
+        next) cmd_next "$@" ;;
+        prev|back) cmd_prev "$@" ;;
+        fav|favorite) cmd_fav "$@" ;;
         archive) cmd_archive "$@" ;;
         status) cmd_status "$@" ;;
         list) cmd_list "$@" ;;
@@ -4432,6 +5486,7 @@ main() {
         rotate) cmd_rotate "$@" ;;
         rotate-start) cmd_rotate start ;;
         rotate-stop) cmd_rotate stop ;;
+        auto) cmd_auto "$@" ;;
         help|-h|--help) usage ;;
         *) die "Unknown command: $cmd" ;;
     esac
