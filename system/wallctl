@@ -1538,9 +1538,9 @@ menu_select() {
     local i
     for (( i = 0; i < count; i++ )); do
         if (( i == sel )); then
-            printf "  \033[7m ${items[$i]} \033[0m\n"
+            printf '  \033[7m %s \033[0m\n' "${items[$i]}"
         else
-            printf "   ${items[$i]}\n"
+            printf '   %s\n' "${items[$i]}"
         fi
     done
     # Hint line
@@ -1588,9 +1588,9 @@ menu_select() {
                     for (( i = 0; i < count; i++ )); do
                         printf '\033[2K\r'
                         if (( i == sel )); then
-                            printf "  \033[7m ${items[$i]} \033[0m\n"
+                            printf '  \033[7m %s \033[0m\n' "${items[$i]}"
                         else
-                            printf "   ${items[$i]}\n"
+                            printf '   %s\n' "${items[$i]}"
                         fi
                     done
                     printf '\033[2K\r\n\033[2K\r'
@@ -1607,9 +1607,9 @@ menu_select() {
             for (( i = 0; i < count; i++ )); do
                 printf '\033[2K\r'
                 if (( i == sel )); then
-                    printf "  \033[7m ${items[$i]} \033[0m\n"
+                    printf '  \033[7m %s \033[0m\n' "${items[$i]}"
                 else
-                    printf "   ${items[$i]}\n"
+                    printf '   %s\n' "${items[$i]}"
                 fi
             done
             # Redraw hint
