@@ -79,6 +79,10 @@ MAX_CURRENT_WARN=100
 FETCH_LIMIT=30
 FETCH_TIMEOUT=20
 LIVE_RATIO=50
+LIVE_PLAY_RATIO="15"
+LIVE_MAX_HEIGHT=1440
+LIVE_MAX_FPS=30
+LIVE_AUTO_PAUSE=1
 LIVE_MONITORS="*"
 LIVE_ON_BATTERY=0
 LIVE_MIN_DURATION=5
@@ -554,6 +558,10 @@ MAX_CURRENT_WARN=$MAX_CURRENT_WARN
 FETCH_LIMIT=$FETCH_LIMIT
 FETCH_TIMEOUT=$FETCH_TIMEOUT
 LIVE_RATIO=$LIVE_RATIO
+LIVE_PLAY_RATIO="$LIVE_PLAY_RATIO"
+LIVE_MAX_HEIGHT=$LIVE_MAX_HEIGHT
+LIVE_MAX_FPS=$LIVE_MAX_FPS
+LIVE_AUTO_PAUSE=$LIVE_AUTO_PAUSE
 LIVE_MONITORS="$LIVE_MONITORS"
 LIVE_ON_BATTERY=$LIVE_ON_BATTERY
 LIVE_MIN_DURATION=$LIVE_MIN_DURATION
@@ -665,6 +673,10 @@ MAX_CURRENT_WARN=100
 FETCH_LIMIT=30
 FETCH_TIMEOUT=20
 LIVE_RATIO=50
+LIVE_PLAY_RATIO="15"
+LIVE_MAX_HEIGHT=1440
+LIVE_MAX_FPS=30
+LIVE_AUTO_PAUSE=1
 LIVE_MONITORS="*"
 LIVE_ON_BATTERY=0
 LIVE_MIN_DURATION=5
@@ -705,6 +717,10 @@ load_config() {
     : "${REVIEW_POOL:=new}"
     : "${WALLCTL_VIEWER:=}"
     : "${LIVE_RATIO:=50}"
+    : "${LIVE_PLAY_RATIO:=15}"
+    : "${LIVE_MAX_HEIGHT:=1440}"
+    : "${LIVE_MAX_FPS:=30}"
+    : "${LIVE_AUTO_PAUSE:=1}"
     : "${LIVE_MONITORS:=*}"
     : "${LIVE_ON_BATTERY:=0}"
     : "${LIVE_MIN_DURATION:=5}"
@@ -1060,8 +1076,11 @@ pick_random_wallpaper() {
             if (( ${#live_files[@]} > 0 )) && can_play_live; then
                 if (( ${#static_files[@]} == 0 )); then
                     want_live=1
-                elif (( LIVE_RATIO > 0 && (RANDOM % 100) < LIVE_RATIO )); then
-                    want_live=1
+                elif [[ "$LIVE_PLAY_RATIO" == "auto" ]]; then
+                    local total_n=$(( ${#live_files[@]} + ${#static_files[@]} ))
+                    (( (RANDOM % total_n) < ${#live_files[@]} )) && want_live=1 || true
+                elif [[ "$LIVE_PLAY_RATIO" =~ ^[0-9]+$ ]] && (( LIVE_PLAY_RATIO > 0 )); then
+                    (( (RANDOM % 100) < LIVE_PLAY_RATIO )) && want_live=1 || true
                 fi
             fi
 
@@ -1263,6 +1282,64 @@ download_image() {
     return 0
 }
 
+# Probe codec/height/fps and convert AV1 or >LIVE_MAX_HEIGHT videos once to H.264.
+# Prints final path to stdout. Returns: 0=converted, 2=already optimal, 1=error.
+normalize_live_video() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+    command -v ffprobe >/dev/null 2>&1 || { printf '%s\n' "$file"; return 2; }
+
+    local info codec w h rate_str fps_num fps_den fps=0
+    info=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=codec_name,width,height,r_frame_rate \
+        -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null | paste -sd ' ' || true)
+    read -r codec w h rate_str <<< "$info"
+    [[ -n "$codec" && "$h" =~ ^[0-9]+$ ]] || { printf '%s\n' "$file"; return 2; }
+
+    if [[ "$rate_str" == */* ]]; then
+        fps_num="${rate_str%/*}"
+        fps_den="${rate_str#*/}"
+        if [[ "$fps_num" =~ ^[0-9]+$ && "$fps_den" =~ ^[0-9]+$ ]] && (( fps_den > 0 )); then
+            fps=$(( (fps_num + fps_den / 2) / fps_den ))
+        fi
+    elif [[ "$rate_str" =~ ^[0-9]+$ ]]; then
+        fps="$rate_str"
+    fi
+
+    local need_convert=0
+    [[ "$codec" == "av1" ]] && need_convert=1
+    (( h > LIVE_MAX_HEIGHT )) && need_convert=1
+    if (( need_convert == 0 )); then
+        printf '%s\n' "$file"
+        return 2
+    fi
+
+    command -v ffmpeg >/dev/null 2>&1 || { printf '%s\n' "$file"; return 2; }
+
+    local vf="scale=-2:trunc(min(ih\,${LIVE_MAX_HEIGHT})/2)*2"
+    if (( fps > LIVE_MAX_FPS )); then
+        vf="${vf},fps=${LIVE_MAX_FPS}"
+    fi
+
+    local base_noext="${file%.*}"
+    local tmp_out="${base_noext}.opt.$$.mp4"
+    local final_out="${base_noext}.mp4"
+
+    if ffmpeg -v error -y -i "$file" -an \
+        -vf "$vf" \
+        -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -movflags +faststart \
+        "$tmp_out" 2>/dev/null && [[ -s "$tmp_out" ]]; then
+        rm -f "$file"
+        mv "$tmp_out" "$final_out"
+        printf '%s\n' "$final_out"
+        return 0
+    fi
+
+    rm -f "$tmp_out"
+    printf '%s\n' "$file"
+    return 1
+}
+
 download_ytdlp_video() {
     local url="$1"
     local prefix="$2"
@@ -1275,7 +1352,8 @@ download_ytdlp_video() {
     tmp_dir=$(mktemp -d)
     tmp_tpl="$tmp_dir/${prefix}.%(ext)s"
 
-    local fmt="bestvideo[height>=${MIN_HEIGHT}][width>=${MIN_WIDTH}][ext=mp4][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][ext=mp4][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][ext=webm][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][filesize<=${LIVE_MAX_SIZE_MB}M]"
+    # Prefer hardware-decodable codecs (H.264/VP9, never AV1) capped at LIVE_MAX_HEIGHT & LIVE_MAX_FPS
+    local fmt="bestvideo[vcodec!^=av01][height>=${MIN_HEIGHT}][height<=${LIVE_MAX_HEIGHT}][fps<=${LIVE_MAX_FPS}][ext=mp4][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[vcodec!^=av01][height>=${MIN_HEIGHT}][height<=${LIVE_MAX_HEIGHT}][fps<=${LIVE_MAX_FPS}][ext=webm][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[vcodec!^=av01][height>=${MIN_HEIGHT}][height<=${LIVE_MAX_HEIGHT}][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][height<=${LIVE_MAX_HEIGHT}][filesize<=${LIVE_MAX_SIZE_MB}M]/bestvideo[height>=${MIN_HEIGHT}][filesize<=${LIVE_MAX_SIZE_MB}M]"
 
     if ! yt-dlp --no-playlist --quiet --no-warnings \
         --socket-timeout "$FETCH_TIMEOUT" \
@@ -1306,6 +1384,15 @@ download_ytdlp_video() {
             rm -rf "$tmp_dir"
             return 1
         fi
+    fi
+
+    # If the video is AV1 or exceeds LIVE_MAX_HEIGHT, convert once to GPU-friendly H.264
+    local norm_path
+    norm_path=$(normalize_live_video "$downloaded") || true
+    if [[ -n "$norm_path" && -f "$norm_path" ]]; then
+        downloaded="$norm_path"
+        ext="${downloaded##*.}"
+        ext="${ext,,}"
     fi
 
     valid_ext ".${ext}" || { rm -rf "$tmp_dir"; return 1; }
@@ -1467,6 +1554,101 @@ EOF
     fi
     spinner_idle
     die "failed to import (check URL, resolution >= ${MIN_WIDTH}x${MIN_HEIGHT}, landscape=${LANDSCAPE_ONLY}, or duplicate)"
+}
+
+cmd_optimize_live() {
+    load_config
+    require_commands ffmpeg ffprobe
+    local target_pool="current"
+    local dry_run=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pool)
+                [[ $# -ge 2 ]] || die "--pool requires: new|current|old|all"
+                target_pool="$2"
+                shift 2
+                ;;
+            --dry-run)
+                dry_run=1
+                shift
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: $SCRIPT_NAME optimize-live [--pool current|new|old|all] [--dry-run]
+
+Permanently converts AV1 or >${LIVE_MAX_HEIGHT}p live wallpapers in-place to
+hardware-decodable H.264 (capped at ${LIVE_MAX_HEIGHT}p, ${LIVE_MAX_FPS}fps).
+EOF
+                return 0
+                ;;
+            *)
+                die "Unknown optimize-live flag: $1"
+                ;;
+        esac
+    done
+
+    if [[ -t 1 ]]; then
+        draw_screen "optimize live wallpapers"
+    fi
+
+    local -a scan_dirs=()
+    case "$target_pool" in
+        all) scan_dirs=("$WALLPAPER_DIR_CURRENT" "$WALLPAPER_DIR_NEW" "$WALLPAPER_DIR_OLD") ;;
+        new|current|old) scan_dirs=("$(pool_dir "$target_pool")") ;;
+        *) die "Invalid pool: $target_pool" ;;
+    esac
+
+    local scanned=0 converted=0 already_ok=0 failed=0
+    local dir file info codec w h rate_str new_path rc
+    for dir in "${scan_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r -d '' file; do
+            scanned=$((scanned + 1))
+            info=$(ffprobe -v error -select_streams v:0 \
+                -show_entries stream=codec_name,width,height,r_frame_rate \
+                -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null | paste -sd ' ' || true)
+            read -r codec w h rate_str <<< "$info"
+            local bname
+            bname=$(basename "$file")
+            if [[ "$codec" != "av1" ]] && (( ${h:-0} <= LIVE_MAX_HEIGHT )); then
+                already_ok=$((already_ok + 1))
+                continue
+            fi
+
+            if (( dry_run == 1 )); then
+                print_info "would convert: $bname ($codec ${w}x${h} @ ${rate_str})"
+                converted=$((converted + 1))
+                continue
+            fi
+
+            print_info "converting: $bname ($codec ${w}x${h} -> h264 <=${LIVE_MAX_HEIGHT}p ${LIVE_MAX_FPS}fps)..."
+            spinner_active
+            rc=0
+            new_path=$(normalize_live_video "$file") || rc=$?
+            spinner_idle
+            if (( rc == 0 )); then
+                if [[ "$new_path" != "$file" ]] && is_favorite "$file"; then
+                    fav_remove "$file"
+                    fav_add "$new_path"
+                fi
+                print_success "converted: $(basename "$new_path")"
+                converted=$((converted + 1))
+            elif (( rc == 2 )); then
+                already_ok=$((already_ok + 1))
+            else
+                print_warn "failed to convert: $bname"
+                failed=$((failed + 1))
+            fi
+        done < <(find "$dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.webm' \) -print0)
+    done
+
+    if (( dry_run == 1 )); then
+        print_info "dry-run: $converted file(s) would be converted ($already_ok already optimal, $scanned scanned)"
+    else
+        print_success "done: converted $converted, already optimal $already_ok, failed $failed (scanned $scanned)"
+        log "optimize-live: pool=$target_pool converted=$converted ok=$already_ok failed=$failed"
+    fi
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2789,7 +2971,8 @@ cmd_status() {
     printf "  ${DIM}config: %s${RESET}\n" "$CONFIG_FILE"
     printf "  ${DIM}viewer: %s${RESET}\n" "${WALLCTL_VIEWER:-auto}"
     printf "  ${DIM}landscape only: %s${RESET}\n" "$LANDSCAPE_ONLY"
-    printf "  ${DIM}live ratio target: %s%%${RESET}\n" "$LIVE_RATIO"
+    printf "  ${DIM}live fetch ratio: %s%% | live play ratio: %s${RESET}\n" "$LIVE_RATIO" "$LIVE_PLAY_RATIO"
+    printf "  ${DIM}live cap: %sp @ %sfps | auto-pause: %s${RESET}\n" "$LIVE_MAX_HEIGHT" "$LIVE_MAX_FPS" "$( (( LIVE_AUTO_PAUSE )) && echo yes || echo no)"
     printf "  ${DIM}hash retention: %sd${RESET}\n" "$HASH_RETENTION_DAYS"
     printf "  ${DIM}archive policy: %sd age, batch %s${RESET}\n" "$ARCHIVE_AGE_DAYS" "$ARCHIVE_BATCH"
 }
@@ -3307,7 +3490,12 @@ set_wallpaper() {
             fi
         fi
         # setsid --fork detaches mpvpaper so wallctl's cleanup() trap won't kill it
-        setsid --fork mpvpaper -o "no-audio loop hwdec=auto panscan=1.0" "$monitor" "$file" >/dev/null 2>&1
+        local -a mpvpaper_args=()
+        if (( LIVE_AUTO_PAUSE == 1 )); then
+            mpvpaper_args+=(-p)
+        fi
+        mpvpaper_args+=(-o "no-audio loop hwdec=auto-safe profile=fast panscan=1.0")
+        setsid --fork mpvpaper "${mpvpaper_args[@]}" "$monitor" "$file" >/dev/null 2>&1
         mkdir -p "$STATE_DIR"
         printf '%s\n' "$file" > "$CURRENT_LIVE_FILE"
         (( record_history == 1 )) && history_push "$file"
@@ -5028,6 +5216,9 @@ cmd_config() {
         printf "  20) live monitors        %s\n" "$LIVE_MONITORS"
         printf "  21) live on battery      %s\n" "$( (( LIVE_ON_BATTERY )) && echo yes || echo no)"
         printf "  22) desktop notify       %s\n" "$( (( WALLCTL_NOTIFY )) && echo yes || echo no)"
+        printf "  24) live play ratio      %s\n" "$LIVE_PLAY_RATIO"
+        printf "  25) live max height      %sp\n" "$LIVE_MAX_HEIGHT"
+        printf "  26) live auto-pause      %s\n" "$( (( LIVE_AUTO_PAUSE )) && echo yes || echo no)"
 
         print_section "Advanced"
         printf "  15) hash retention       %sd\n" "$HASH_RETENTION_DAYS"
@@ -5187,6 +5378,29 @@ cmd_config() {
                 printf "pexels api key (empty to clear): "
                 read -r value
                 PEXELS_API_KEY="$value"
+                ;;
+            24)
+                printf "live play ratio (0-100 or auto): "
+                read -r value
+                if [[ "$value" == "auto" ]] || ( [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 0 && value <= 100 )) ); then
+                    LIVE_PLAY_RATIO="$value"
+                else
+                    print_warn "invalid ratio (use 0-100 or auto)"
+                fi
+                ;;
+            25)
+                printf "live max height (e.g. 1080 or 1440): "
+                read -r value
+                [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 720 )) && LIVE_MAX_HEIGHT="$value" || print_warn "invalid height"
+                ;;
+            26)
+                printf "auto-pause mpvpaper when covered (yes/no): "
+                read -r value
+                case "$value" in
+                    yes|y|1) LIVE_AUTO_PAUSE=1 ;;
+                    no|n|0) LIVE_AUTO_PAUSE=0 ;;
+                    *) print_warn "invalid input" ;;
+                esac
                 ;;
             e|E)
                 ${EDITOR:-nano} "$CONFIG_FILE"
@@ -5391,6 +5605,8 @@ Commands:
                                 Download into inbox (new pool)
   import <url> [--pool new|current] [--notify]
                                 Import a single image or live video URL
+  optimize-live [--pool current|new|old|all] [--dry-run]
+                                Convert AV1 / >2K live files in-place to H.264
   triage [--pool new|current|old]
                                 Thumbnail grid review with bulk actions
   apply [file|random|--live|--static|--pick] [--notify]
@@ -5465,6 +5681,7 @@ main() {
         menu) cmd_menu "$@" ;;
         fetch|download) cmd_fetch "$@" ;;
         import) cmd_import "$@" ;;
+        optimize-live) cmd_optimize_live "$@" ;;
         triage|review) cmd_triage "$@" ;;
         apply) cmd_apply "$@" ;;
         next) cmd_next "$@" ;;
