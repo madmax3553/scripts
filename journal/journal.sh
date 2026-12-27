@@ -12,7 +12,7 @@
 # Purpose: Consolidated journal management with daily planning, TODO review, and window control
 # Dependencies: nvim, jq, hyprctl (optional), ghostty/kitty/alacritty (optional)
 # Author: groot
-# Modified: 2026-12-23
+# Modified: 2026-12-27
 
 set -euo pipefail
 
@@ -615,7 +615,32 @@ recover_untemplated_journal() {
     journal_log "recovered untemplated journal: ${JOURNAL_FILE}"
 }
 
+sync_journal_before_generate() {
+    [[ -d "${JOURNAL_DIR}/.git" ]] || return 0
+    command -v git >/dev/null 2>&1 || return 0
+
+    # Only fast-forward when tracked working tree is clean so local edits are never disturbed
+    git -C "${JOURNAL_DIR}" diff-index --quiet HEAD -- 2>/dev/null || return 0
+
+    local pull_cmd=(git -C "${JOURNAL_DIR}" pull --ff-only --quiet)
+    if command -v timeout >/dev/null 2>&1; then
+        if timeout 3 "${pull_cmd[@]}" 2>/dev/null; then
+            journal_log "pre-sync: fast-forwarded journal repo"
+        else
+            journal_log "pre-sync: skipped (offline, timed out, or diverged)"
+        fi
+    else
+        if "${pull_cmd[@]}" 2>/dev/null; then
+            journal_log "pre-sync: fast-forwarded journal repo"
+        else
+            journal_log "pre-sync: skipped (offline or diverged)"
+        fi
+    fi
+}
+
 ensure_today() {
+    sync_journal_before_generate
+
     if [[ ! -f "${JOURNAL_FILE}" ]]; then
         create_today_template
         log_success "Created today's journal entry"
