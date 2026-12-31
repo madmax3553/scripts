@@ -46,6 +46,7 @@ NPM_REINSTALL_REQUIRED=0
 MIFFE_ROUTE_IPS=()
 MIFFE_WIFI_GATEWAY=""
 MIFFE_WIFI_DEVICE=""
+MIFFE_PROBE_FILE=""
 
 # Status helpers
 print_logo() {
@@ -122,6 +123,9 @@ release_lock() {
 
 cleanup_update() {
     local address
+    if [[ -n "$MIFFE_PROBE_FILE" ]]; then
+        rm -f -- "$MIFFE_PROBE_FILE"
+    fi
     for address in "${MIFFE_ROUTE_IPS[@]}"; do
         # The log belongs to the invoking user, so redirect before sudo.
         # shellcheck disable=SC2024
@@ -136,7 +140,7 @@ cleanup_update() {
 
 # Route only the configured miffe server addresses after Wi-Fi proves reachable.
 enable_miffe_wifi() {
-    local server host port url route address reachable=0
+    local server host port url route address entries reachable=0
     local -a addresses=()
     server=$(pacman-conf --repo miffe Server 2>/dev/null | head -n 1) || return 1
     [[ "$server" =~ ^https?://([^/:]+)(:[0-9]+)?(/.*)?$ ]] || return 1
@@ -160,15 +164,24 @@ enable_miffe_wifi() {
 
     mapfile -t addresses < <(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
     (( ${#addresses[@]} > 0 )) || return 1
+    MIFFE_PROBE_FILE=$(mktemp) || return 1
     for address in "${addresses[@]}"; do
         # Existing host routes belong to the user or another service.
         [[ -z "$(ip -4 route show exact "${address}/32")" ]] || return 1
         if curl -4 --noproxy '*' --interface "$MIFFE_WIFI_DEVICE" --resolve "$host:$port:$address" \
             --fail --silent --show-error --location --connect-timeout 5 --max-time 15 \
-            --output /dev/null "$url" >>"$LOG_FILE" 2>&1; then
-            reachable=1
+            --output "$MIFFE_PROBE_FILE" "$url" >>"$LOG_FILE" 2>&1; then
+            if entries=$(bsdtar -tf "$MIFFE_PROBE_FILE" 2>>"$LOG_FILE") && \
+                [[ "$entries" == */desc* ]]; then
+                reachable=1
+            else
+                warn "Miffe returned an invalid database over Wi-Fi."
+                printf '%s\n' "Miffe Wi-Fi response is not a valid repository archive: $address" >>"$LOG_FILE"
+            fi
         fi
     done
+    rm -f -- "$MIFFE_PROBE_FILE"
+    MIFFE_PROBE_FILE=""
     (( reachable )) || return 1
     for address in "${addresses[@]}"; do
         # The log belongs to the invoking user, so redirect before sudo.
@@ -476,17 +489,30 @@ main() {
     if [[ "$DISTRO" == "arch" ]]; then
         info "Updating system (yay)..."
         local YAY_LOG=$(mktemp)
+        local miffe_cache_error=0
         # Capture output to check for file conflicts while still showing it to the user
         if yay -Syu --noconfirm 2>&1 | tee "$YAY_LOG"; then
             ok
             cat "$YAY_LOG" >>"$LOG_FILE"
         else
             cat "$YAY_LOG" >>"$LOG_FILE"
-            if grep -Eqi "failed retrieving file 'miffe\\.db'|miffe\\.db failed to download" "$YAY_LOG"; then
+            if grep -Eqi "failed retrieving file 'miffe\\.db'|miffe\\.db failed to download|could not open file .*/miffe\\.db: Unrecognized archive format" "$YAY_LOG"; then
                 warn "Miffe database download failed; checking Wi-Fi..."
                 if enable_miffe_wifi; then
                     info "Retrying system update with miffe routed through Wi-Fi..."
-                    if yay -Syu --noconfirm 2>&1 | tee -a "$LOG_FILE"; then
+                    if [[ -f /var/lib/pacman/sync/miffe.db ]] && \
+                        ! bsdtar -tf /var/lib/pacman/sync/miffe.db >/dev/null 2>&1; then
+                        # Remove only an invalid cached database after validating the Wi-Fi response.
+                        if ! sudo -n rm -f -- /var/lib/pacman/sync/miffe.db; then
+                            fail "Could not remove invalid cached miffe database."
+                            SYSTEM_ERRORS="${SYSTEM_ERRORS}could not remove invalid miffe database\n"
+                            ERRORS_OCCURRED=1
+                            miffe_cache_error=1
+                        fi
+                    fi
+                    if (( miffe_cache_error )); then
+                        fail "Skipping Wi-Fi retry."
+                    elif yay -Syyu --noconfirm 2>&1 | tee -a "$LOG_FILE"; then
                         ok
                     else
                         fail "System update failed after Wi-Fi retry."
