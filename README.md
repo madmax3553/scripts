@@ -152,7 +152,7 @@ Scripts are deployed to `~/.local/bin/` via GNU Stow:
 | `install.sh` | Tuigreet neon theme installer |
 | `notifications.sh` | Waybar notification indicator (`mako`) |
 | `startgp` | Git project initializer |
-| `update` | Comprehensive system updater with Braille spinner and Groot logo |
+| `update` | System updater; retries a failed miffe database download over Wi-Fi when available |
 | `wifi.sh` | WiFi AP selector using `nmcli` and `fuzzel` |
 | `wifistatus.sh` | Waybar WiFi status indicator |
 

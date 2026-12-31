@@ -43,6 +43,9 @@ PIP_ERRORS=""
 SYSTEM_ERRORS=""
 XMAKE_ERRORS=""
 NPM_REINSTALL_REQUIRED=0
+MIFFE_ROUTE_IPS=()
+MIFFE_WIFI_GATEWAY=""
+MIFFE_WIFI_DEVICE=""
 
 # Status helpers
 print_logo() {
@@ -115,6 +118,68 @@ acquire_lock() {
 release_lock() {
     flock -u "$LOCK_FD" 2>/dev/null || true
     eval "exec $LOCK_FD>&-" 2>/dev/null || true
+}
+
+cleanup_update() {
+    local address
+    for address in "${MIFFE_ROUTE_IPS[@]}"; do
+        # The log belongs to the invoking user, so redirect before sudo.
+        # shellcheck disable=SC2024
+        if ! sudo -n ip -4 route del "${address}/32" via "$MIFFE_WIFI_GATEWAY" \
+            dev "$MIFFE_WIFI_DEVICE" >>"$LOG_FILE" 2>&1; then
+            warn "Could not remove temporary route for $address; check $LOG_FILE"
+        fi
+    done
+    MIFFE_ROUTE_IPS=()
+    release_lock
+}
+
+# Route only the configured miffe server addresses after Wi-Fi proves reachable.
+enable_miffe_wifi() {
+    local server host port url route address reachable=0
+    local -a addresses=()
+    server=$(pacman-conf --repo miffe Server 2>/dev/null | head -n 1) || return 1
+    [[ "$server" =~ ^https?://([^/:]+)(:[0-9]+)?(/.*)?$ ]] || return 1
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]#:}"
+    if [[ -z "$port" ]]; then
+        if [[ "$server" == https://* ]]; then port=443; else port=80; fi
+    fi
+    url="${server%/}/miffe.db"
+    route=$(ip -4 route show default 2>/dev/null | while read -r line; do
+        local device
+        device=$(awk '{for (i=1; i<=NF; i++) if ($i=="dev") print $(i+1)}' <<< "$line")
+        if [[ -d "/sys/class/net/$device/wireless" ]]; then
+            printf '%s\n' "$line"
+            break
+        fi
+    done)
+    MIFFE_WIFI_GATEWAY=$(awk '{for (i=1; i<=NF; i++) if ($i=="via") print $(i+1)}' <<< "$route")
+    MIFFE_WIFI_DEVICE=$(awk '{for (i=1; i<=NF; i++) if ($i=="dev") print $(i+1)}' <<< "$route")
+    [[ -n "$MIFFE_WIFI_GATEWAY" && -n "$MIFFE_WIFI_DEVICE" ]] || return 1
+
+    mapfile -t addresses < <(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
+    (( ${#addresses[@]} > 0 )) || return 1
+    for address in "${addresses[@]}"; do
+        # Existing host routes belong to the user or another service.
+        [[ -z "$(ip -4 route show exact "${address}/32")" ]] || return 1
+        if curl -4 --noproxy '*' --interface "$MIFFE_WIFI_DEVICE" --resolve "$host:$port:$address" \
+            --fail --silent --show-error --location --connect-timeout 5 --max-time 15 \
+            --output /dev/null "$url" >>"$LOG_FILE" 2>&1; then
+            reachable=1
+        fi
+    done
+    (( reachable )) || return 1
+    for address in "${addresses[@]}"; do
+        # The log belongs to the invoking user, so redirect before sudo.
+        # shellcheck disable=SC2024
+        if ! sudo -n ip -4 route add "${address}/32" via "$MIFFE_WIFI_GATEWAY" \
+            dev "$MIFFE_WIFI_DEVICE" >>"$LOG_FILE" 2>&1; then
+            return 1
+        fi
+        MIFFE_ROUTE_IPS+=("$address")
+    done
+    return 0
 }
 
 LOG_FILE="$HOME/.local/log/updater.log"
@@ -396,7 +461,9 @@ main() {
         fail "Update already running"
         exit 1
     fi
-    trap release_lock EXIT
+    trap cleanup_update EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     if [[ "${1:-}" == "--mirrors" ]]; then
         run_with_spinner "Forcing mirror update..." sudo reflector --country 'United States' --latest 20 --age 12 --protocol https --sort rate --save /etc/pacman.d/mirrorlist
@@ -415,7 +482,23 @@ main() {
             cat "$YAY_LOG" >>"$LOG_FILE"
         else
             cat "$YAY_LOG" >>"$LOG_FILE"
-            if grep -Eqi 'GPGME error: No data|invalid or corrupted database.*(PGP signature|signature)|failed to synchronize all databases' "$YAY_LOG"; then
+            if grep -Eqi "failed retrieving file 'miffe\\.db'|miffe\\.db failed to download" "$YAY_LOG"; then
+                warn "Miffe database download failed; checking Wi-Fi..."
+                if enable_miffe_wifi; then
+                    info "Retrying system update with miffe routed through Wi-Fi..."
+                    if yay -Syu --noconfirm 2>&1 | tee -a "$LOG_FILE"; then
+                        ok
+                    else
+                        fail "System update failed after Wi-Fi retry."
+                        SYSTEM_ERRORS="${SYSTEM_ERRORS}yay -Syu failed after miffe Wi-Fi retry\n"
+                        ERRORS_OCCURRED=1
+                    fi
+                else
+                    fail "Miffe Wi-Fi fallback unavailable; see log."
+                    SYSTEM_ERRORS="${SYSTEM_ERRORS}miffe database unavailable; Wi-Fi fallback failed\n"
+                    ERRORS_OCCURRED=1
+                fi
+            elif grep -Eqi 'GPGME error: No data|invalid or corrupted database.*(PGP signature|signature)|failed to synchronize all databases' "$YAY_LOG"; then
                 fail "Repository database signature check failed."
                 if repair_pacman_sync_databases; then
                     info "Retrying system update after repository database refresh..."
