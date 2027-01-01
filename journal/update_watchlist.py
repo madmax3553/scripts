@@ -4,7 +4,7 @@
 # Dependencies: python3, simplejustwatchapi
 # Usage: update_watchlist.py [--help] [options]
 # Author: groot
-# Modified: 2026-12-12
+# Modified: 2026-12-31
 
 import argparse
 import fcntl
@@ -66,6 +66,8 @@ class WatchResult:
     became_available: bool
     checked: bool
     services: tuple[str, ...]
+    errored: bool = False
+    error_msg: str = ""
 
 
 def clean_provider_name(name):
@@ -563,7 +565,27 @@ def query_item(item, country, my_services):
         url = getattr(best_match, 'url', None) or f'https://www.justwatch.com/{country.lower()}'
         return build_result(item, status, url, actionable=actionable, services=available_services)
     except Exception as exc:
-        return build_result(item, f"⚠️ Error: {exc}", None, actionable=False, services=[])
+        # Preserve existing line/status on transient network/SSL errors instead of
+        # clobbering every entry in watchlist.md (which causes massive git merge conflicts).
+        existing_line = (
+            f"{item.clean_line} {item.old_suffix}".rstrip()
+            if item.old_suffix
+            else item.clean_line
+        )
+        old_key = status_key(item.old_suffix)
+        return WatchResult(
+            idx=item.idx,
+            source_line=existing_line,
+            diary_line="",
+            old_status_key=old_key,
+            new_status_key=old_key,
+            changed=False,
+            became_available=False,
+            checked=item.checked,
+            services=(),
+            errored=True,
+            error_msg=str(exc),
+        )
 
 
 def fetch_provider_catalog(country):
@@ -1069,25 +1091,42 @@ def main():
                     executor.map(lambda item: query_item(item, country, my_services), items)
                 )
 
-            for result in results:
-                lines[result.idx] = f"{result.source_line}\n"
+            errored_results = [result for result in results if result.errored]
+            succeeded_results = [result for result in results if not result.errored]
 
-            provider_catalog = fetch_provider_catalog(country)
-            discovered_services = set()
-            for result in results:
-                discovered_services.update(result.services)
-            known_services.update(provider_catalog)
-            known_services.update(discovered_services)
-            known_services.update(checked_services)
-            lines = update_service_config(lines, checked_services, known_services)
+            if errored_results:
+                sample_err = errored_results[0].error_msg
+                print(
+                    f"Warning: JustWatch lookup failed for {len(errored_results)}/{len(results)} "
+                    f"item(s); preserved existing statuses. Sample error: {sample_err}",
+                    file=sys.stderr,
+                )
 
-            changed_count = sum(1 for result in results if result.changed)
-            new_service_count = len((provider_catalog | discovered_services) - initial_known_services)
-            print(
-                f"Watchlist updated successfully "
-                f"({changed_count} status change(s), {new_service_count} new service(s))."
-            )
-            should_write = True
+            if succeeded_results:
+                for result in succeeded_results:
+                    lines[result.idx] = f"{result.source_line}\n"
+
+                provider_catalog = fetch_provider_catalog(country)
+                discovered_services = set()
+                for result in succeeded_results:
+                    discovered_services.update(result.services)
+                known_services.update(provider_catalog)
+                known_services.update(discovered_services)
+                known_services.update(checked_services)
+                lines = update_service_config(lines, checked_services, known_services)
+
+                changed_count = sum(1 for result in succeeded_results if result.changed)
+                new_service_count = len((provider_catalog | discovered_services) - initial_known_services)
+                print(
+                    f"Watchlist updated successfully "
+                    f"({changed_count} status change(s), {new_service_count} new service(s))."
+                )
+                should_write = True
+            else:
+                print(
+                    "Skipped writing watchlist.md because all JustWatch lookups failed.",
+                    file=sys.stderr,
+                )
         else:
             print("No items to update.")
 

@@ -12,7 +12,7 @@
 # Purpose: Dedicated cache writer for repo status and system updates
 # Dependencies: jq, flock, repostatus, yay/checkupdates
 # Author: groot
-# Modified: 2026-04-01
+# Modified: 2026-12-31
 
 set -euo pipefail
 
@@ -26,7 +26,9 @@ REPOS_CACHE="repos-data"
 UPDATES_CACHE="updates-data"
 REPOS_INTERVAL="${STATUS_REPOS_INTERVAL:-300}"      # 5 minutes
 UPDATES_INTERVAL="${STATUS_UPDATES_INTERVAL:-1800}"  # 30 minutes
+STATUS_AUTO_SYNC="${STATUS_AUTO_SYNC:-1}"            # Run repostatus --auto before status scan
 PID_FILE="${CACHE_DIR}/status-daemon.pid"
+NOTIFIED_ISSUES_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/repostatus/notified_issues"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Functions
@@ -48,14 +50,43 @@ Commands:
 Environment:
   STATUS_REPOS_INTERVAL     Repo refresh interval in seconds (default: 300)
   STATUS_UPDATES_INTERVAL   Update refresh interval in seconds (default: 1800)
+  STATUS_AUTO_SYNC          Set to 0 to disable unattended repostatus --auto (default: 1)
 EOF
+}
+
+run_auto_sync_repos() {
+    [[ "$STATUS_AUTO_SYNC" == "1" ]] || return 1
+
+    cache_debug_log "status-daemon: running repostatus --auto"
+    local issues=""
+    issues=$(repostatus --auto 2>/dev/null) || true
+
+    mkdir -p "$(dirname "$NOTIFIED_ISSUES_FILE")"
+    if [[ -z "$issues" ]]; then
+        rm -f "$NOTIFIED_ISSUES_FILE"
+        return 0
+    fi
+
+    local prev_issues=""
+    [[ -f "$NOTIFIED_ISSUES_FILE" ]] && prev_issues=$(<"$NOTIFIED_ISSUES_FILE")
+    if [[ "$issues" != "$prev_issues" ]]; then
+        printf '%s\n' "$issues" >"$NOTIFIED_ISSUES_FILE"
+        if command -v notify-send &>/dev/null; then
+            notify-send -u normal "Repo Sync Needs Attention" "$issues" 2>/dev/null || true
+        fi
+    fi
+    return 0
 }
 
 generate_repos_data() {
     # Call repostatus --json-summary and pass through the raw JSON
     # This is the canonical raw data format that all consumers read
     local json_data
-    json_data=$(repostatus --json-summary 2>/dev/null) || return 1
+    if [[ "${REPOS_JUST_SYNCED:-0}" == "1" ]]; then
+        json_data=$(REPOSTATUS_DISABLE_FETCH=1 repostatus --json-summary 2>/dev/null) || return 1
+    else
+        json_data=$(repostatus --json-summary 2>/dev/null) || return 1
+    fi
     [[ -z "$json_data" ]] && return 1
 
     # Validate JSON before writing
@@ -193,7 +224,11 @@ do_status() {
 
 refresh_repos() {
     cache_debug_log "status-daemon: refreshing repos data"
-    cache_update_with_lock "$REPOS_CACHE" generate_repos_data
+    local just_synced=0
+    if run_auto_sync_repos; then
+        just_synced=1
+    fi
+    REPOS_JUST_SYNCED="$just_synced" cache_update_with_lock "$REPOS_CACHE" generate_repos_data
     # Also regenerate the waybar-formatted cache
     generate_repos_waybar
 }
